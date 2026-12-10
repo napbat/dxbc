@@ -1,11 +1,4 @@
 * text=auto eol=lf
-*.eti binary
 
-# ELF fixtures built by tests/fixtures/**/build.sh.
-*.so binary
-*.dll binary
-crates/elevator-linux/tests/fixtures/cleanup-x86_64 binary
-crates/elevator-linux/tests/fixtures/loader/cet binary
-crates/elevator-linux/tests/fixtures/loader/execstack binary
-crates/elevator-linux/tests/fixtures/loader/nopie-lazy binary
-crates/elevator-linux/tests/fixtures/loader/pie-now binary
+# Shader containers that fxc and dxc wrote.
+*.dxbc binary
