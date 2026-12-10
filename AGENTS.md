@@ -24,9 +24,9 @@ Do not publish to crates.io without the owner's go-ahead.
 The crate reads and writes DirectX shader containers (`DXBC`): the header, the chunk table, the
 checksum, and each chunk that it recognizes.
 
-- Decode no instruction. An instruction decoder, such as `dasm-dxbc`, reads the bytecode.
-- Depend on no image, loader, disassembler or analysis crate. `elevator-direct3d` and other
-  tools depend on this crate, not the reverse.
+- Decode no instruction. The bytecode stays bytes for an instruction decoder.
+- Depend on no image, loader, disassembler or analysis crate. Tools depend on this crate, not
+  the reverse.
 - Parse a field only with evidence: a public specification, the output of `fxc` or `dxc`, or a
   public note on the format. State the source in the doc comment of the type. Keep each field
   that no source explains as raw bytes.

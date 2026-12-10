@@ -8,7 +8,7 @@ use crate::version::{ShaderStage, ShaderVersion};
 /// The bytecode of a `SHEX` or `SHDR` chunk.
 ///
 /// The crate reads the version token and the length token of the program
-/// only. An instruction decoder, such as `dasm-dxbc`, reads the rest.
+/// only. The instructions stay bytes for an instruction decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShaderBytecode<'a> {
     /// `SHEX` or `SHDR`.
