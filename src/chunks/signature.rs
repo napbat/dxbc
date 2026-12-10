@@ -62,8 +62,9 @@ impl Version {
         })
     }
 
-    /// The number of bytes of one element record of this layout.
-    pub(crate) fn stride(self) -> usize {
+    /// Return the length in bytes of one element record of this layout.
+    #[must_use]
+    pub const fn stride(self) -> usize {
         match self {
             Self::V0 => 24,
             Self::V5 => 28,

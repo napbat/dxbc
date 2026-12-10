@@ -12,7 +12,7 @@ use crate::chunks::WORD_LEN;
 use crate::util::Fourcc;
 
 /// Why a [`ChunkWriter`](crate::ChunkWriter) cannot write a chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ChunkWriteError {
     /// A reserved field holds a value other than zero.

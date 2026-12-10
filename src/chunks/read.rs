@@ -12,7 +12,7 @@ use crate::chunks::WORD_LEN;
 use crate::util::{Fourcc, widen};
 
 /// Why a parser cannot read a chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ChunkParseError {
     /// A field reaches past the end of the payload.
