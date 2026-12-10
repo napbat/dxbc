@@ -3,8 +3,8 @@ use alloc::vec::Vec;
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
 use super::{
-    FSSM_MAGIC, InflateFailure, MAX_FSSM_LEN, NativeError, NativePart, NativeStageKind, XBCH_MAGIC,
-    XDAT_MAGIC, XdatKind, parse_native,
+    FSSM_MAGIC, InflateFailure, MAX_FSSM_LEN, NativeCode, NativeError, NativePart, NativeStageKind,
+    XBCH_MAGIC, XDAT_MAGIC, XdatKind,
 };
 
 /// The zlib level of the test streams.
@@ -123,7 +123,7 @@ fn a_dxil_chunk_with_an_xdat_table_gives_its_entries_and_its_inflated_program() 
     let blob = fssm();
     let bytes = chunk(&xbch(&blob, blob.len() as u64));
 
-    let native = parse_native(&bytes)
+    let native = NativeCode::parse(&bytes)
         .expect("the table reads")
         .expect("the chunk holds a table");
 
@@ -164,7 +164,7 @@ fn a_dxil_chunk_without_an_xdat_table_holds_no_native_code() {
     let mut bytes = chunk(&xbch(&fssm(), 0));
     bytes[0x18..0x1C].copy_from_slice(b"BC\xC0\xDE");
 
-    assert_eq!(parse_native(&bytes), Ok(None));
+    assert_eq!(NativeCode::parse(&bytes), Ok(None));
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn a_malformed_native_part_fails_with_the_error_of_its_defect() {
         ),
     ];
     for (name, bytes, expected) in rows {
-        let error = parse_native(&bytes).expect_err(name);
+        let error = NativeCode::parse(&bytes).expect_err(name);
 
         assert_eq!(error, expected, "{name}");
     }

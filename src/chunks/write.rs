@@ -1,12 +1,17 @@
-//! The error of a chunk writer, and the checks that the writers share.
+//! The error of a chunk writer, and the checks and the helpers that the
+//! writers share.
 //!
 //! A chunk value has public fields, so a caller can set a value that the
 //! wire format cannot store. A writer checks each such field and returns a
 //! [`ChunkWriteError`] instead of a chunk that a reader refuses.
 
+use alloc::vec::Vec;
 use core::fmt;
 
-/// Why a [`ChunkWriter`](super::ChunkWriter) cannot write a chunk.
+use crate::chunks::WORD_LEN;
+use crate::util::Fourcc;
+
+/// Why a [`ChunkWriter`](crate::ChunkWriter) cannot write a chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChunkWriteError {
@@ -49,10 +54,7 @@ impl fmt::Display for ChunkWriteError {
         | Self::NullByte { chunk, field }
         | Self::TooLarge { chunk, field }
         | Self::Invalid { chunk, field, .. }) = self;
-        for byte in chunk {
-            write!(formatter, "{}", char::from(*byte).escape_default())?;
-        }
-        write!(formatter, " field {field}: ")?;
+        write!(formatter, "{} field {field}: ", Fourcc(*chunk))?;
         match self {
             Self::Reserved { .. } => formatter.write_str("a reserved field must be zero"),
             Self::NullByte { .. } => formatter.write_str("the string holds a null byte"),
@@ -132,16 +134,23 @@ pub(crate) fn require(
     }
 }
 
+/// Appends `fill` bytes to `output` until its length is a multiple of a
+/// word.
+pub(crate) fn pad_words(output: &mut Vec<u8>, fill: u8) {
+    output.resize(output.len().next_multiple_of(WORD_LEN), fill);
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::borrow::Cow;
     use alloc::vec::Vec;
 
     use super::ChunkWriteError;
-    use crate::chunks::{ChunkWriter, dxil::DxilData, ildn::DebugName, vers::CompilerVersion};
+    use crate::ChunkWriter;
+    use crate::chunks::{dxil::Program, ildn::DebugName, vers::CompilerVersion};
 
-    fn dxil(major_version: u8) -> DxilData<'static> {
-        DxilData {
+    fn dxil(major_version: u8) -> Program<'static> {
+        Program {
             fourcc: *b"DXIL",
             shader_kind: 0,
             major_version,

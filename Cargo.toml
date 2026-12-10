@@ -3,18 +3,19 @@ name = "dxbc"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Reader and writer of DirectX shader containers (DXBC/DXIL): the container, its checksum and its parts, with no instruction decoder"
+description = "A no_std reader and writer of DirectX shader containers (DXBC and DXIL): the header, the checksum and each chunk"
 license = "MIT"
 repository = "https://github.com/napbat/dxbc"
 readme = "README.md"
 keywords = ["dxbc", "dxil", "directx", "shader", "container"]
-categories = ["parser-implementations", "graphics"]
+categories = ["parser-implementations", "encoding", "graphics", "no-std"]
+documentation = "https://docs.rs/dxbc"
+include = ["/src/**", "/tests/**", "/README.md", "/LICENSE"]
 
 [dependencies]
 memchr = { version = "2.8.0", default-features = false }
 # The zlib streams of the native programs of Xbox Series containers.
 miniz_oxide = "0.9"
-nostdio = "0.2.0"
 
 [lints.rust]
 warnings = { level = "deny", priority = -2 }
@@ -38,6 +39,8 @@ style = { level = "deny", priority = -1 }
 complexity = { level = "deny", priority = -1 }
 perf = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
+# The API names no item twice: no `chunks::signature::SignatureElement`.
+module_name_repetitions = "deny"
 
 [lints.rustdoc]
 all = { level = "warn", priority = -1 }

@@ -1,23 +1,51 @@
-//! RDEF chunk parser — resource definitions.
+//! The `RDEF` chunk: the resource definitions of a Shader Model 4 or 5
+//! program, its constant buffers, its resource bindings and the name of its
+//! compiler.
 //!
-//! The RDEF chunk describes constant buffers, resource bindings, and the
-//! compiler creator string. Layout (28-byte header):
-//!   0x00: u32 — constant buffer count
-//!   0x04: u32 — constant buffer offset
-//!   0x08: u32 — bound resource count
-//!   0x0C: u32 — bound resource offset
-//!   0x10: u32 — target version (minor | major<<8 | type<<16)
-//!   0x14: u32 — compile flags
-//!   0x18: u32 — creator string offset
+//! No Microsoft document states the layout. It follows the output of `fxc`
+//! and the reader of Wine's `d3dcompiler` (`reflection.c`); its records hold
+//! the fields of `D3D11_SHADER_BUFFER_DESC`, `D3D11_SHADER_INPUT_BIND_DESC`,
+//! `D3D11_SHADER_VARIABLE_DESC` and `D3D11_SHADER_TYPE_DESC`
+//! (`d3d11shader.h`). The header of 28 bytes holds:
+//!
+//! - `0x00`: the constant buffer count;
+//! - `0x04`: the constant buffer offset;
+//! - `0x08`: the resource binding count;
+//! - `0x0C`: the resource binding offset;
+//! - `0x10`: the target version (`minor | major << 8 | type << 16`);
+//! - `0x14`: the compile flags;
+//! - `0x18`: the offset of the creator string.
+//!
+//! A Shader Model 5 chunk follows it with the `RD11` header ([`Rd11Header`]).
+
+mod parse;
+#[cfg(test)]
+mod tests;
+mod write;
 
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::ChunkWriter;
+use crate::chunks::Original;
 
-/// Parsed RDEF chunk — constant buffers, resource bindings, and creator string.
-#[derive(Debug)]
+/// The `FourCC` of the chunk.
+const CHUNK: [u8; 4] = *b"RDEF";
+
+/// The length of the `RDEF` header in bytes, before the RD11 header.
+const HEADER_LEN: usize = 28;
+
+/// The length of the RD11 header in bytes: eight words.
+const RD11_LEN: usize = 32;
+
+/// Return the major version of the shader model that `target_version`
+/// names.
+const fn major_version(target_version: u32) -> u32 {
+    (target_version >> 8) & 0xFF
+}
+
+/// The resource definitions of an `RDEF` chunk.
+#[derive(Debug, Clone)]
 pub struct ResourceDef<'a> {
     /// Constant buffer definitions (layouts and variables).
     pub constant_buffers: Vec<CBufferDef<'a>>,
@@ -31,12 +59,7 @@ pub struct ResourceDef<'a> {
     pub compile_flags: u32,
     /// SM5 RD11 layout descriptor (32 bytes after the main header). None for SM4.
     pub rd11: Option<Rd11Header>,
-    /// Original bytes retained for a layout-preserving no-op rewrite.
-    #[doc(hidden)]
-    pub original_data: Option<Cow<'a, [u8]>>,
-    /// Canonical encoding of the semantic state at parse time.
-    #[doc(hidden)]
-    pub original_canonical: Option<Vec<u8>>,
+    original: Option<Original<'a>>,
 }
 
 /// The SM5 RD11 layout descriptor embedded after the 28-byte RDEF header.
@@ -60,7 +83,42 @@ pub struct Rd11Header {
     pub interface_slot_count: u32,
 }
 
+impl<'a> ResourceDef<'a> {
+    /// Return the resource definitions of these fields, which write in the
+    /// canonical layout.
+    #[must_use]
+    pub fn new(
+        constant_buffers: Vec<CBufferDef<'a>>,
+        bindings: Vec<ResourceBinding<'a>>,
+        creator: Cow<'a, str>,
+        target_version: u32,
+        compile_flags: u32,
+        rd11: Option<Rd11Header>,
+    ) -> Self {
+        Self {
+            constant_buffers,
+            bindings,
+            creator,
+            target_version,
+            compile_flags,
+            rd11,
+            original: None,
+        }
+    }
+}
+
 impl Rd11Header {
+    /// Return whether the header states the record sizes of the RD11
+    /// layout, which the parser and the writer require.
+    const fn has_rd11_sizes(self) -> bool {
+        self.header_size == 60
+            && self.constant_buffer_stride == 24
+            && matches!(self.resource_binding_stride, 32 | 40)
+            && self.variable_stride == 40
+            && self.type_stride == 36
+            && self.member_stride == 12
+    }
+
     /// Return the serialized dwords in order.
     #[must_use]
     pub const fn to_words(self) -> [u32; 8] {
@@ -93,7 +151,7 @@ impl Rd11Header {
 }
 
 /// A single constant buffer and its variable layout.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CBufferDef<'a> {
     /// Constant buffer name (e.g. `"$Globals"`, `"cb0"`).
     pub name: Cow<'a, str>,
@@ -108,7 +166,7 @@ pub struct CBufferDef<'a> {
 }
 
 /// A variable inside a constant buffer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CBufferVariable<'a> {
     /// Variable name.
     pub name: Cow<'a, str>,
@@ -392,7 +450,7 @@ pub const SIF_UNUSED: u32 = 0x10;
 pub const SLOT_UNUSED: u32 = 0xFFFF_FFFF;
 
 /// A shader resource binding (texture, sampler, cbuffer, UAV, etc.).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ResourceBinding<'a> {
     /// Binding name.
     pub name: Cow<'a, str>,
@@ -462,11 +520,7 @@ impl ResourceBinding<'_> {
     }
 
     /// Write the type, dimension, slot, bind count, and flags columns.
-    ///
-    /// # Errors
-    ///
-    /// Returns the formatter's error if any write fails.
-    pub fn fmt_columns(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt_columns(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "{:<12} {:<8} {:<4} {:<5}",
@@ -490,8 +544,56 @@ impl fmt::Display for ResourceBinding<'_> {
     }
 }
 
-mod parse;
-pub use parse::parse_rdef;
-#[cfg(test)]
-mod tests;
-mod write;
+impl fmt::Display for ResourceDef<'_> {
+    /// Write the creator, the bindings and the constant buffers as a
+    /// commented table, as `fxc /dumpbin` does.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.creator.is_empty() {
+            writeln!(f, "// Compiled with: {}", self.creator)?;
+        }
+        if !self.bindings.is_empty() {
+            let width = column_width(self.bindings.iter().map(|binding| binding.name.len()));
+            writeln!(f, "//")?;
+            writeln!(f, "// Resource Bindings:")?;
+            writeln!(
+                f,
+                "// {:<width$} {:<12} {:<8} {:<4} {:<5} Flags",
+                "Name", "Type", "Dim", "Slot", "Count"
+            )?;
+            writeln!(
+                f,
+                "// {:-<width$} {:-<12} {:-<8} {:-<4} {:-<5} -----",
+                "", "", "", "", ""
+            )?;
+            for binding in &self.bindings {
+                write!(f, "// {:<width$} ", binding.name)?;
+                binding.fmt_columns(f)?;
+                writeln!(f)?;
+            }
+        }
+        for buffer in &self.constant_buffers {
+            let width = column_width(buffer.variables.iter().map(|variable| variable.name.len()));
+            writeln!(f, "//")?;
+            writeln!(f, "// cbuffer {} ({} bytes)", buffer.name, buffer.size)?;
+            writeln!(f, "//   {:<width$} {:<6}  Size", "Name", "Offset")?;
+            writeln!(f, "//   {:-<width$} {:-<6}  ----", "", "")?;
+            for variable in &buffer.variables {
+                writeln!(
+                    f,
+                    "//   {:<width$} {:<6}  {}",
+                    variable.name, variable.offset, variable.size
+                )?;
+            }
+        }
+        writeln!(f, "//")
+    }
+}
+
+/// The narrowest name column of a table: the longest name, and at least the
+/// width of the heading `Name`.
+fn column_width(lengths: impl Iterator<Item = usize>) -> usize {
+    lengths.max().unwrap_or(0).max(NAME_HEADING_LEN)
+}
+
+/// The width of the heading `Name` of a name column.
+const NAME_HEADING_LEN: usize = 4;

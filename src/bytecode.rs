@@ -1,7 +1,8 @@
 //! The Shader Model 4 and 5 bytecode of a `SHEX` or `SHDR` chunk: its
 //! version token, without its instructions.
 
-use crate::util::read_u32;
+use crate::chunk::ChunkParseError;
+use crate::chunks::Reader;
 use crate::version::{ShaderStage, ShaderVersion};
 
 /// The bytecode of a `SHEX` or `SHDR` chunk.
@@ -21,26 +22,37 @@ pub struct ShaderBytecode<'a> {
 }
 
 impl<'a> ShaderBytecode<'a> {
-    /// Reads the version token of the payload `bytes` of the chunk `fourcc`.
+    /// Read the version token of the payload `bytes` of the chunk `fourcc`.
     ///
     /// The version token holds the minor version in bits 0 to 3, the major
     /// version in bits 4 to 7 and the program type in bits 16 to 31. The
     /// token after it states the length of the program in 32-bit tokens.
-    /// Returns `None` when the token names no Shader Model 4.0, 4.1, 5.0 or
-    /// 5.1 profile, or when the length token states more tokens than the
-    /// payload holds. The chunk then stays opaque.
-    #[must_use]
-    pub fn parse(fourcc: [u8; 4], bytes: &'a [u8]) -> Option<Self> {
-        let token = read_u32(bytes, 0)?;
-        let length = usize::try_from(read_u32(bytes, 4)?).ok()?;
-        if length < 2 || length.checked_mul(4)? > bytes.len() {
-            return None;
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChunkParseError`] when the payload is shorter than its two
+    /// tokens or than the length it states, or when the version token names
+    /// no Shader Model 4.0, 4.1, 5.0 or 5.1 profile.
+    pub fn parse(fourcc: [u8; 4], bytes: &'a [u8]) -> Result<Self, ChunkParseError> {
+        let reader = Reader::new(fourcc, bytes);
+        let token = reader.u32("version token", 0)?;
+        let length = reader.u32("length token", 4)?;
+        if length < 2 {
+            return Err(reader.invalid("length token", "the program holds its two tokens"));
         }
-        let minor = u8::try_from(token & 0xF).ok()?;
-        let major = u8::try_from((token >> 4) & 0xF).ok()?;
-        let stage = ShaderStage::from_program_type(u16::try_from(token >> 16).ok()?)?;
-        let profile = profile(stage, major, minor)?;
-        Some(Self {
+        reader.records(
+            "program",
+            0,
+            usize::try_from(length).unwrap_or(usize::MAX),
+            4,
+        )?;
+        let [low, _, kind_low, kind_high] = token.to_le_bytes();
+        let (minor, major) = (low & 0xF, low >> 4);
+        let unsupported = || reader.unsupported("version token", u64::from(token));
+        let stage = ShaderStage::from_program_type(u16::from_le_bytes([kind_low, kind_high]))
+            .ok_or_else(unsupported)?;
+        let profile = profile(stage, major, minor).ok_or_else(unsupported)?;
+        Ok(Self {
             fourcc,
             bytes,
             profile,

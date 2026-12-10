@@ -8,7 +8,16 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+cargo build --target thumbv7em-none-eabihf   # the crate stays no_std
+cargo package --allow-dirty                   # the published files build
 ```
+
+A change of the fuzz target also needs `cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings`.
+A change of a parser also needs `cargo run --release --example corpus -- <files>` over the
+containers you have; each container must check clean. `.github/workflows/ci.yml` runs these
+checks, the minimum Rust version and one minute of fuzzing on each push.
+
+Do not publish to crates.io without the owner's go-ahead.
 
 ## Scope
 
@@ -21,7 +30,7 @@ checksum, and each chunk that it recognizes.
 - Parse a field only with evidence: a public specification, the output of `fxc` or `dxc`, or a
   public note on the format. State the source in the doc comment of the type. Keep each field
   that no source explains as raw bytes.
-- A chunk that a parser does not recognize stays `ChunkData::Unknown`, with its bytes.
+- A chunk whose layout no public source states stays `ChunkData::Opaque`, with its bytes.
 - A parse and a write of a chunk give its bytes again. Test this round trip for each writer.
 
 ## Rust guidelines
@@ -30,7 +39,7 @@ The crate follows the [Pragmatic Rust Guidelines](https://microsoft.github.io/ru
 of Microsoft. It is `no_std` with `alloc`.
 
 - Treat each container as untrusted input. Do not panic on input data. Use checked reads, and
-  return an error or `ChunkData::Unknown`.
+  return a typed error.
 - Bound each allocation that a value from the file controls, with a named limit or with the
   length of the bytes that hold the records.
 - Read a fixed-size record as portex does. Declare a `#[repr(C)]` layout type that states the

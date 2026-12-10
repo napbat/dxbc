@@ -1,11 +1,16 @@
+use alloc::vec::Vec;
+
+use super::types::{HEADER_LEN, valid_static_sampler};
 use super::*;
+use crate::chunks::words;
+use crate::{ChunkParseError, ChunkWriter};
 
 #[test]
 fn version_1_1_uses_flagged_descriptor_strides() {
-    let root = RootSignature {
-        version: RootSignatureVersion::V1_1,
-        flags: 1,
-        parameters: alloc::vec![
+    let root = RootSignature::new(
+        RootSignatureVersion::V1_1,
+        1,
+        alloc::vec![
             RootParameter {
                 visibility: ShaderVisibility::Pixel,
                 param_type: RootParameterType::DescriptorTable {
@@ -28,12 +33,10 @@ fn version_1_1_uses_flagged_descriptor_strides() {
                 },
             },
         ],
-        static_samplers: Vec::new(),
-        original_data: None,
-        original_canonical: None,
-    };
+        Vec::new(),
+    );
     let bytes = root.write_payload().expect("the chunk writes");
-    let parsed = parse_rts0(&bytes).expect("valid root signature 1.1");
+    let parsed = RootSignature::parse(&bytes).expect("valid root signature 1.1");
     let RootParameterType::DescriptorTable { ranges } = &parsed.parameters[0].param_type else {
         panic!("descriptor table expected");
     };
@@ -48,11 +51,11 @@ fn version_1_1_uses_flagged_descriptor_strides() {
 
 #[test]
 fn version_1_2_appends_static_sampler_flags() {
-    let root = RootSignature {
-        version: RootSignatureVersion::V1_2,
-        flags: 0,
-        parameters: Vec::new(),
-        static_samplers: alloc::vec![StaticSampler {
+    let root = RootSignature::new(
+        RootSignatureVersion::V1_2,
+        0,
+        Vec::new(),
+        alloc::vec![StaticSampler {
             filter: 0,
             address_u: 1,
             address_v: 1,
@@ -68,12 +71,10 @@ fn version_1_2_appends_static_sampler_flags() {
             visibility: ShaderVisibility::Mesh,
             flags: 2,
         }],
-        original_data: None,
-        original_canonical: None,
-    };
+    );
     let bytes = root.write_payload().expect("the chunk writes");
-    assert_eq!(bytes.len(), HEADER_SIZE + 56);
-    let parsed = parse_rts0(&bytes).expect("valid root signature 1.2");
+    assert_eq!(bytes.len(), HEADER_LEN + 56);
+    let parsed = RootSignature::parse(&bytes).expect("valid root signature 1.2");
     assert_eq!(parsed.static_samplers[0].flags, 2);
     assert_eq!(parsed.write_payload().expect("the chunk writes"), bytes);
 }
@@ -109,18 +110,12 @@ fn static_sampler_validation_matches_dxc_lod_rules() {
 
 #[test]
 fn accepted_trailing_layout_is_preserved_until_edited() {
-    let root = RootSignature {
-        version: RootSignatureVersion::V1_1,
-        flags: 0,
-        parameters: Vec::new(),
-        static_samplers: Vec::new(),
-        original_data: None,
-        original_canonical: None,
-    };
+    let root = RootSignature::new(RootSignatureVersion::V1_1, 0, Vec::new(), Vec::new());
     let mut noncanonical = root.write_payload().expect("the chunk writes");
     noncanonical.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
 
-    let mut parsed = parse_rts0(&noncanonical).expect("valid root signature with trailing data");
+    let mut parsed =
+        RootSignature::parse(&noncanonical).expect("valid root signature with trailing data");
     assert_eq!(
         parsed.write_payload().expect("the chunk writes"),
         noncanonical
@@ -129,9 +124,101 @@ fn accepted_trailing_layout_is_preserved_until_edited() {
     let edited = parsed.write_payload().expect("the chunk writes");
     assert_ne!(edited, noncanonical);
     assert_eq!(
-        parse_rts0(&edited)
+        RootSignature::parse(&edited)
             .expect("canonical edited root signature")
             .flags,
         1
     );
+}
+
+/// Return a version 1.1 header with `parameters` parameters at offset 24 and
+/// no static sampler.
+fn header(version: u32, parameters: u32, flags: u32) -> Vec<u8> {
+    words(&[version, parameters, 24, 0, 24, flags])
+}
+
+#[test]
+fn a_malformed_payload_gives_its_error() {
+    let mut odd_size = header(2, 0, 0);
+    odd_size.push(0);
+    let mut bad_visibility = header(2, 1, 0);
+    bad_visibility.extend_from_slice(&words(&[1, 9, 36, 0, 0, 0]));
+    let mut bad_parameter_type = header(2, 1, 0);
+    bad_parameter_type.extend_from_slice(&words(&[7, 0, 36, 0, 0, 0]));
+    let cases: [(&str, Vec<u8>, ChunkParseError); 7] = [
+        (
+            "truncated header",
+            alloc::vec![0; 8],
+            ChunkParseError::Truncated {
+                chunk: CHUNK,
+                field: "header",
+                offset: 0,
+                len: HEADER_LEN,
+                available: 8,
+            },
+        ),
+        (
+            "size not a multiple of four",
+            odd_size,
+            ChunkParseError::Invalid {
+                chunk: CHUNK,
+                field: "payload",
+                rule: "the size is not a multiple of four bytes",
+            },
+        ),
+        (
+            "unknown version",
+            header(9, 0, 0),
+            ChunkParseError::Unsupported {
+                chunk: CHUNK,
+                field: "version",
+                value: 9,
+            },
+        ),
+        (
+            "invalid flags",
+            header(2, 0, 0x1000),
+            ChunkParseError::Invalid {
+                chunk: CHUNK,
+                field: "flags",
+                rule: "the root-signature flags are not valid",
+            },
+        ),
+        (
+            "unknown visibility",
+            bad_visibility,
+            ChunkParseError::Unsupported {
+                chunk: CHUNK,
+                field: "parameter visibility",
+                value: 9,
+            },
+        ),
+        (
+            "unknown parameter type",
+            bad_parameter_type,
+            ChunkParseError::Unsupported {
+                chunk: CHUNK,
+                field: "parameter type",
+                value: 7,
+            },
+        ),
+        (
+            "lying parameter count",
+            header(2, u32::MAX, 0),
+            ChunkParseError::Truncated {
+                chunk: CHUNK,
+                field: "parameters",
+                offset: HEADER_LEN,
+                len: usize::try_from(u32::MAX).unwrap_or(usize::MAX) * 12,
+                available: HEADER_LEN,
+            },
+        ),
+    ];
+    for (name, bytes, expected) in cases {
+        assert_eq!(
+            RootSignature::parse(&bytes).err(),
+            Some(expected),
+            "row {name}"
+        );
+    }
 }

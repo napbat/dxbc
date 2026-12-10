@@ -1,68 +1,46 @@
-//! Input/output/patch-constant signature parsing (ISGN, OSGN, PCSG, ISG1, OSG1, PSG1).
+//! The signature chunks: the input (`ISGN`, `ISG1`), the output (`OSGN`,
+//! `OSG1`, `OSG5`) and the patch constant (`PCSG`, `PSG1`) signature of a
+//! shader, one element for each register that a stage passes to the next.
+//!
+//! The layout of `ISG1`, `OSG1` and `PSG1` is `DxilProgramSignature` and
+//! `DxilProgramSignatureElement` of DXC's `DxilContainer.h`. The elements of
+//! `ISGN`, `OSGN` and `PCSG` lack the stream and the minimum precision, and
+//! those of `OSG5` lack the minimum precision; their layout follows the
+//! output of `fxc` and the reader of vkd3d-shader (`dxbc.c`).
+
+mod display;
+mod parse;
+#[cfg(test)]
+mod tests;
+mod write;
 
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
-use core::fmt;
 
-use super::{ChunkWriteError, ChunkWriter, WritableChunk, no_null, sized, wire_u32};
+use crate::chunks::Original;
 
-use crate::util::{StringTableWriter, read_cstring_checked, read_u32};
-
-/// A parsed signature chunk, preserving its original `FourCC` for round-tripping.
+/// A signature chunk, with the `FourCC` that states its layout.
 ///
-/// Different `FourCCs` use different binary layouts (element strides, optional
-/// fields). Storing the `FourCC` ensures `ISG1` stays `ISG1` instead of
-/// collapsing to `ISGN` on write.
-#[derive(Debug)]
+/// The `FourCCs` differ in the layout of their elements, so the writer keeps
+/// `ISG1` an `ISG1` and does not write it as an `ISGN`.
+#[derive(Debug, Clone)]
 pub struct Signature<'a> {
     /// Original `FourCC` (e.g. `ISGN`, `ISG1`, `OSG5`, `OSGN`, `PCSG`, `PSG1`).
     pub fourcc: [u8; 4],
     /// Parsed signature elements.
-    pub elements: Vec<SignatureElement<'a>>,
+    pub elements: Vec<Element<'a>>,
     /// Opaque bytes after the last referenced semantic string.
     ///
     /// The format has no string-table length field. In practice these bytes
     /// include compiler-specific DWORD padding and may also contain unreferenced
     /// strings, so they must be retained verbatim.
     pub trailing_data: Vec<u8>,
-    /// Original payload retained for a layout-preserving no-op rewrite.
-    #[doc(hidden)]
-    pub original_data: Option<Cow<'a, [u8]>>,
-    /// Canonical encoding of the semantic state at parse time.
-    #[doc(hidden)]
-    pub original_canonical: Option<Vec<u8>>,
-}
-
-impl fmt::Display for Signature<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for e in &self.elements {
-            writeln!(f, "{e}")?;
-        }
-
-        Ok(())
-    }
-}
-
-impl ChunkWriter for Signature<'_> {
-    fn fourcc(&self) -> [u8; 4] {
-        self.fourcc
-    }
-
-    fn write_payload(&self) -> Result<Vec<u8>, ChunkWriteError> {
-        let canonical =
-            write_signature_with_trailing(self.fourcc, &self.elements, &self.trailing_data)?.data;
-        if self.original_canonical.as_deref() == Some(canonical.as_slice())
-            && let Some(original) = &self.original_data
-        {
-            return Ok(original.to_vec());
-        }
-        Ok(canonical)
-    }
+    original: Option<Original<'a>>,
 }
 
 /// Which binary layout variant was used in the DXBC chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignatureVersion {
+pub enum Version {
     /// ISGN / OSGN / PCSG — 24 bytes per element.
     V0,
     /// OSG5 — 28 bytes per element (prepends `stream`).
@@ -71,14 +49,15 @@ pub enum SignatureVersion {
     V1,
 }
 
-impl SignatureVersion {
-    /// Derive the version from a `FourCC` string.
+impl Version {
+    /// Return the version of the `FourCC` of a signature chunk, or `None`
+    /// when the `FourCC` names no signature.
     #[must_use]
-    pub fn from_fourcc(fourcc: &str) -> Option<Self> {
-        Some(match fourcc {
-            "ISGN" | "OSGN" | "PCSG" => Self::V0,
-            "OSG5" => Self::V5,
-            "ISG1" | "OSG1" | "PSG1" => Self::V1,
+    pub fn from_fourcc(fourcc: [u8; 4]) -> Option<Self> {
+        Some(match &fourcc {
+            b"ISGN" | b"OSGN" | b"PCSG" => Self::V0,
+            b"OSG5" => Self::V5,
+            b"ISG1" | b"OSG1" | b"PSG1" => Self::V1,
             _ => return None,
         })
     }
@@ -162,22 +141,6 @@ impl MinPrecision {
     }
 }
 
-impl fmt::Display for MinPrecision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Default => Ok(()),
-            Self::Float16 => write!(f, " [min16f]"),
-            Self::Float2_8 => write!(f, " [min2_8f]"),
-            Self::Reserved => write!(f, " [reserved]"),
-            Self::SInt16 => write!(f, " [min16i]"),
-            Self::UInt16 => write!(f, " [min16u]"),
-            Self::Any16 => write!(f, " [any16]"),
-            Self::Any10 => write!(f, " [any10]"),
-            Self::Unknown(v) => write!(f, " [minprec={v}]"),
-        }
-    }
-}
-
 /// Component data type for signature elements (`D3D_REGISTER_COMPONENT_TYPE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -247,7 +210,7 @@ impl ComponentType {
 /// signature chunks use aggregate tessellation-factor values 11–16 and the
 /// pixel-output range 64–70, while SHEX uses per-edge values 11–22.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignatureSystemValue {
+pub enum SystemValue {
     /// No system-value interpretation.
     Undefined,
     /// `SV_Position`.
@@ -306,7 +269,7 @@ pub enum SignatureSystemValue {
     Unknown(u32),
 }
 
-impl SignatureSystemValue {
+impl SystemValue {
     /// Decode a raw signature system-value ID.
     #[must_use]
     pub fn from_u32(value: u32) -> Self {
@@ -428,14 +391,14 @@ impl SignatureSystemValue {
 }
 
 /// A parsed input or output signature element.
-#[derive(Debug)]
-pub struct SignatureElement<'a> {
+#[derive(Debug, Clone)]
+pub struct Element<'a> {
     /// Semantic name (e.g. `"POSITION"`, `"TEXCOORD"`).
     pub semantic_name: Cow<'a, str>,
     /// Semantic index (e.g. `0` for `TEXCOORD0`, `1` for `TEXCOORD1`).
     pub semantic_index: u32,
     /// System-value semantic (`D3D_NAME`).
-    pub system_value: SignatureSystemValue,
+    pub system_value: SystemValue,
     /// Component data type (`D3D_REGISTER_COMPONENT_TYPE` value).
     pub component_type: u32,
     /// Register number (`v#` for inputs, `o#` for outputs).
@@ -456,416 +419,20 @@ pub struct SignatureElement<'a> {
     pub min_precision: Option<MinPrecision>,
 }
 
-impl SignatureElement<'_> {
-    /// The component type name.
+/// The length of the signature header in bytes: the element count and the
+/// offset of the element records.
+const HEADER_LEN: usize = 8;
+
+impl<'a> Signature<'a> {
+    /// Return a signature of `fourcc` with `elements` and no trailing data,
+    /// which writes in the canonical layout.
     #[must_use]
-    pub fn component_type_name(&self) -> &'static str {
-        match ComponentType::from_u32(self.component_type) {
-            Some(ct) => ct.name(),
-            None => "unknown",
+    pub fn new(fourcc: [u8; 4], elements: Vec<Element<'a>>) -> Self {
+        Self {
+            fourcc,
+            elements,
+            trailing_data: Vec::new(),
+            original: None,
         }
-    }
-
-    /// Length in characters of the "name with index" string.
-    #[must_use]
-    pub fn name_with_index_len(&self) -> usize {
-        let base = self.semantic_name.len();
-        if self.semantic_index > 0 {
-            base + digit_count(self.semantic_index)
-        } else {
-            base
-        }
-    }
-
-    /// Write the semantic name with index suffix directly to a formatter.
-    ///
-    /// # Errors
-    ///
-    /// Returns the formatter's error if any write fails.
-    pub fn fmt_name_with_index(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.semantic_name)?;
-        if self.semantic_index > 0 {
-            write!(f, "{}", self.semantic_index)?;
-        }
-        Ok(())
-    }
-
-    /// Write the columns after the name: type and register.mask.
-    ///
-    /// # Errors
-    ///
-    /// Returns the formatter's error if any write fails.
-    pub fn fmt_columns(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:>7} v{}.", self.component_type_name(), self.register)?;
-        write_mask(f, self.mask)
-    }
-}
-
-impl fmt::Display for SignatureElement<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Use padding via a Display wrapper to avoid allocating a String.
-        write!(f, "{:<24} ", DisplayNameWithIndex(self))?;
-        self.fmt_columns(f)?;
-        if let Some(s) = self.stream.filter(|stream| *stream != 0) {
-            write!(f, " stream={s}")?;
-        }
-
-        if let Some(mp) = self.min_precision {
-            write!(f, "{mp}")?;
-        }
-
-        Ok(())
-    }
-}
-
-/// Display adapter that writes `semantic_name` + optional index suffix.
-struct DisplayNameWithIndex<'a, 'b>(&'a SignatureElement<'b>);
-
-impl fmt::Display for DisplayNameWithIndex<'_, '_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt_name_with_index(f)
-    }
-}
-
-fn write_mask(f: &mut fmt::Formatter<'_>, mask: u8) -> fmt::Result {
-    if mask & 1 != 0 {
-        f.write_str("x")?;
-    }
-    if mask & 2 != 0 {
-        f.write_str("y")?;
-    }
-    if mask & 4 != 0 {
-        f.write_str("z")?;
-    }
-    if mask & 8 != 0 {
-        f.write_str("w")?;
-    }
-    Ok(())
-}
-
-/// Number of decimal digits in a u32.
-fn digit_count(mut n: u32) -> usize {
-    let mut count = 1;
-    while n >= 10 {
-        n /= 10;
-        count += 1;
-    }
-    count
-}
-
-/// Parse a complete signature chunk, including opaque trailing string-table
-/// data needed for a byte-exact rewrite.
-#[must_use]
-pub fn parse_signature_chunk(fourcc: [u8; 4], data: &[u8]) -> Option<Signature<'_>> {
-    let fourcc_str = core::str::from_utf8(&fourcc).ok()?;
-    let (elements, trailing_data) = parse_signature_data(fourcc_str, data)?;
-    let mut signature = Signature {
-        fourcc,
-        elements,
-        trailing_data,
-        original_data: None,
-        original_canonical: None,
-    };
-    // The parser checks the rules of the writer, so a parsed value always
-    // writes. A value that does not write is no valid chunk.
-    signature.original_canonical = Some(
-        write_signature_with_trailing(
-            signature.fourcc,
-            &signature.elements,
-            &signature.trailing_data,
-        )
-        .ok()?
-        .data,
-    );
-    signature.original_data = Some(Cow::Borrowed(data));
-    Some(signature)
-}
-
-fn parse_signature_data<'a>(
-    fourcc: &str,
-    data: &'a [u8],
-) -> Option<(Vec<SignatureElement<'a>>, Vec<u8>)> {
-    if data.len() < 8 {
-        return None;
-    }
-
-    let ver = SignatureVersion::from_fourcc(fourcc)?;
-    let stride = ver.stride();
-    let count = usize::try_from(read_u32(data, 0)?).ok()?;
-    let parameter_offset = usize::try_from(read_u32(data, 4)?).ok()?;
-    if parameter_offset < 8 || !parameter_offset.is_multiple_of(4) {
-        return None;
-    }
-    let parameter_bytes = count.checked_mul(stride)?;
-    let parameters_end = parameter_offset.checked_add(parameter_bytes)?;
-    if parameters_end > data.len() {
-        return None;
-    }
-
-    let mut elements = Vec::with_capacity(count);
-    let mut strings_end = parameters_end;
-
-    for i in 0..count {
-        let base = parameter_offset.checked_add(i.checked_mul(stride)?)?;
-        let mut field = base;
-
-        let stream = if ver.has_stream() {
-            let value = read_u32(data, field)?;
-            field = field.checked_add(4)?;
-            if value > 3 {
-                return None;
-            }
-            Some(value)
-        } else {
-            None
-        };
-
-        let name_offset = usize::try_from(read_u32(data, field)?).ok()?;
-        field = field.checked_add(4)?;
-        let semantic_index = read_u32(data, field)?;
-        field = field.checked_add(4)?;
-        let system_value = SignatureSystemValue::from_u32(read_u32(data, field)?);
-        field = field.checked_add(4)?;
-        let component_type = read_u32(data, field)?;
-        field = field.checked_add(4)?;
-        let register = read_u32(data, field)?;
-        field = field.checked_add(4)?;
-        let mask = *data.get(field)?;
-        let rw_mask = *data.get(field.checked_add(1)?)?;
-        let padding = u16::from_le_bytes(
-            data.get(field.checked_add(2)?..field.checked_add(4)?)?
-                .try_into()
-                .ok()?,
-        );
-        if mask & 0xf0 != 0 || rw_mask & 0xf0 != 0 {
-            return None;
-        }
-        field = field.checked_add(4)?;
-
-        let min_precision = if ver.has_min_precision() {
-            let value = MinPrecision::from_u32(read_u32(data, field)?);
-            Some(value)
-        } else {
-            None
-        };
-
-        if name_offset < parameters_end {
-            return None;
-        }
-        let semantic_name = read_cstring_checked(data, name_offset)?;
-        strings_end = strings_end.max(
-            name_offset
-                .checked_add(semantic_name.len())?
-                .checked_add(1)?,
-        );
-
-        elements.push(SignatureElement {
-            semantic_name: Cow::Borrowed(semantic_name),
-            semantic_index,
-            system_value,
-            component_type,
-            register,
-            mask,
-            rw_mask,
-            padding,
-            stream,
-            min_precision,
-        });
-    }
-
-    Some((elements, Vec::from(data.get(strings_end..)?)))
-}
-
-/// Serialize a signature chunk back to bytes.
-///
-/// `fourcc` is the 4-byte chunk tag (e.g. `*b"ISGN"`, `*b"OSG1"`).
-/// Returns a `WritableChunk` ready for `encode_dxbc`.
-///
-/// # Errors
-///
-/// Returns the errors of [`write_signature_with_trailing`].
-pub fn write_signature(
-    fourcc: [u8; 4],
-    elements: &[SignatureElement<'_>],
-) -> Result<WritableChunk, ChunkWriteError> {
-    write_signature_with_trailing(fourcc, elements, &[])
-}
-
-/// Serialize a signature and append preserved bytes after its referenced
-/// semantic strings.
-///
-/// # Errors
-///
-/// Returns [`ChunkWriteError`] when `fourcc` is no signature tag, when a
-/// semantic name holds a null byte, or when an element count, a
-/// semantic-name offset or the serialized size exceeds its 32-bit wire
-/// field.
-pub fn write_signature_with_trailing(
-    fourcc: [u8; 4],
-    elements: &[SignatureElement<'_>],
-    trailing_data: &[u8],
-) -> Result<WritableChunk, ChunkWriteError> {
-    let ver = core::str::from_utf8(&fourcc)
-        .ok()
-        .and_then(SignatureVersion::from_fourcc)
-        .ok_or(ChunkWriteError::Invalid {
-            chunk: fourcc,
-            field: "fourcc",
-            rule: "the tag is no signature tag",
-        })?;
-    let stride = ver.stride();
-    let w = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
-
-    // Build string table: collect unique names and assign offsets.
-    // String table starts right after the header + element array.
-    let string_table_start = sized(
-        fourcc,
-        "elements",
-        elements
-            .len()
-            .checked_mul(stride)
-            .and_then(|size| size.checked_add(8)),
-    )?;
-    let mut strings = StringTableWriter::new(string_table_start);
-    let mut name_offsets = Vec::with_capacity(elements.len());
-
-    for elem in elements {
-        no_null(fourcc, "semantic_name", elem.semantic_name.as_bytes())?;
-        name_offsets.push(
-            strings
-                .add(&elem.semantic_name)
-                .ok_or(ChunkWriteError::TooLarge {
-                    chunk: fourcc,
-                    field: "semantic_name",
-                })?,
-        );
-    }
-
-    let total = sized(
-        fourcc,
-        "semantic_name",
-        string_table_start.checked_add(strings.len()),
-    )?;
-    let mut buf = Vec::with_capacity(total);
-
-    // Header: count + 8 bytes (the second u32 is always 8 in real DXBC files)
-    w(&mut buf, wire_u32(fourcc, "elements", elements.len())?);
-    w(&mut buf, 8);
-
-    // Elements
-    for (i, elem) in elements.iter().enumerate() {
-        if ver.has_stream() {
-            w(&mut buf, elem.stream.unwrap_or(0));
-        }
-
-        w(&mut buf, name_offsets[i]);
-        w(&mut buf, elem.semantic_index);
-        w(&mut buf, elem.system_value.to_u32());
-        w(&mut buf, elem.component_type);
-        w(&mut buf, elem.register);
-        buf.push(elem.mask);
-        buf.push(elem.rw_mask);
-        buf.extend_from_slice(&elem.padding.to_le_bytes());
-        if ver.has_min_precision() {
-            w(&mut buf, elem.min_precision.map_or(0, MinPrecision::to_u32));
-        }
-    }
-
-    // String table
-    buf.extend_from_slice(&strings.finish());
-    buf.extend_from_slice(trailing_data);
-
-    // New signatures use neutral zero padding. Parsed signatures supply their
-    // exact compiler-specific padding through `trailing_data` above.
-    while !buf.len().is_multiple_of(4) {
-        buf.push(0);
-    }
-
-    Ok(WritableChunk { fourcc, data: buf })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn signature_system_values_match_the_container_enum() {
-        let cases = [
-            (11, SignatureSystemValue::FinalQuadEdgeTessFactor),
-            (16, SignatureSystemValue::FinalLineDensityTessFactor),
-            (23, SignatureSystemValue::Barycentrics),
-            (25, SignatureSystemValue::CullPrimitive),
-            (64, SignatureSystemValue::Target),
-            (70, SignatureSystemValue::InnerCoverage),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(SignatureSystemValue::from_u32(raw), expected);
-            assert_eq!(expected.to_u32(), raw);
-        }
-    }
-
-    #[test]
-    fn compiler_specific_string_padding_roundtrips() {
-        let element = SignatureElement {
-            semantic_name: Cow::Borrowed("A"),
-            semantic_index: 0,
-            system_value: SignatureSystemValue::Undefined,
-            component_type: 3,
-            register: 0,
-            mask: 0xf,
-            rw_mask: 0xf,
-            padding: 0,
-            stream: Some(0),
-            min_precision: Some(MinPrecision::Default),
-        };
-        let mut bytes = write_signature(*b"ISG1", &[element])
-            .expect("the signature writes")
-            .data;
-        let len = bytes.len();
-        bytes[len - 2..].copy_from_slice(&[0xab, 0xcd]);
-
-        let parsed = parse_signature_chunk(*b"ISG1", &bytes).expect("valid signature");
-        assert_eq!(parsed.trailing_data, [0xab, 0xcd]);
-        assert_eq!(parsed.write_payload().expect("the chunk writes"), bytes);
-    }
-
-    #[test]
-    fn accepted_parameter_offset_is_preserved_until_edited() {
-        let element = SignatureElement {
-            semantic_name: Cow::Borrowed("A"),
-            semantic_index: 0,
-            system_value: SignatureSystemValue::Undefined,
-            component_type: 3,
-            register: 0,
-            mask: 0xf,
-            rw_mask: 0xf,
-            padding: 0,
-            stream: None,
-            min_precision: None,
-        };
-        let canonical = write_signature(*b"ISGN", &[element])
-            .expect("the signature writes")
-            .data;
-        let mut noncanonical = canonical.clone();
-        noncanonical[4..8].copy_from_slice(&12u32.to_le_bytes());
-        noncanonical.splice(8..8, [0xde, 0xad, 0xbe, 0xef]);
-        noncanonical[12..16].copy_from_slice(&36u32.to_le_bytes());
-
-        let mut parsed =
-            parse_signature_chunk(*b"ISGN", &noncanonical).expect("valid offset-based signature");
-        assert_eq!(
-            parsed.write_payload().expect("the chunk writes"),
-            noncanonical
-        );
-        parsed.elements[0].semantic_index = 1;
-        let edited = parsed.write_payload().expect("the chunk writes");
-        assert_ne!(edited, noncanonical);
-        assert_eq!(
-            parse_signature_chunk(*b"ISGN", &edited)
-                .expect("canonical edited signature")
-                .elements[0]
-                .semantic_index,
-            1
-        );
     }
 }

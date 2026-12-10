@@ -1,14 +1,25 @@
-//! Legacy STAT shader statistics.
+//! The `STAT` chunk of a Shader Model 4 or 5 program: the instruction and
+//! register counts that `fxc` records.
 //!
-//! This is the fixed FXC statistics record used by SM4/SM5 containers. A STAT
-//! part beginning with `DxilProgramHeader` is SM6 reflection bitcode and is
-//! dispatched separately by [`super::parse_chunk`].
+//! No Microsoft document states the layout. It follows the output of `fxc`:
+//! the counters of `D3D11_SHADER_DESC` (`d3d11shader.h`) as `u32` values, in
+//! the order that the reader of Wine's `d3dcompiler` (`reflection.c`) reads
+//! them. A `STAT` chunk that starts with a `DxilProgramHeader` holds the
+//! reflection of a Shader Model 6 program instead, which
+//! [`ChunkData::parse`](crate::ChunkData::parse) reads as a
+//! [`Program`](crate::chunks::dxil::Program).
 
+use alloc::vec::Vec;
 use core::fmt;
 
-use super::{ChunkWriteError, ChunkWriter};
+use crate::chunks::{Reader, WORD_LEN};
+use crate::util::write_u32;
+use crate::{ChunkParseError, ChunkWriteError, ChunkWriter};
 
-/// The two observed and structurally complete FXC STAT layouts.
+/// The `FourCC` of the chunk.
+const CHUNK: [u8; 4] = *b"STAT";
+
+/// The two layouts of the `STAT` record that `fxc` writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShaderStatsLayout {
     /// 29 dwords (116 bytes), ending at `IsSampleFrequency`.
@@ -29,7 +40,7 @@ impl ShaderStatsLayout {
     }
 
     const fn dword_len(self) -> usize {
-        self.byte_len() / 4
+        self.byte_len() / WORD_LEN
     }
 }
 
@@ -114,72 +125,85 @@ pub struct ShaderStats {
     pub texture_store_instructions: u32,
 }
 
-impl ShaderStats {}
+/// The number of dwords of the extended layout, the largest STAT record.
+const MAX_DWORDS: usize = 37;
 
-/// Parse a complete FXC STAT record.
-#[must_use]
-pub fn parse_stat(data: &[u8]) -> Option<ShaderStats> {
-    let layout = match data.len() {
-        116 => ShaderStatsLayout::Legacy116,
-        148 => ShaderStatsLayout::Extended148,
-        _ => return None,
-    };
-    let mut dwords = [0u32; 37];
-    for (slot, bytes) in dwords.iter_mut().zip(data.as_chunks::<4>().0) {
-        *slot = u32::from_le_bytes(*bytes);
-    }
-    if dwords[28] > 1 {
-        return None;
-    }
+/// The index of the `IsSampleFrequency` dword, a boolean.
+const SAMPLE_FREQUENCY_DWORD: usize = 28;
 
-    Some(ShaderStats {
-        layout,
-        instruction_count: dwords[0],
-        temp_register_count: dwords[1],
-        define_count: dwords[2],
-        declaration_count: dwords[3],
-        float_instruction_count: dwords[4],
-        int_instruction_count: dwords[5],
-        uint_instruction_count: dwords[6],
-        static_flow_control_count: dwords[7],
-        dynamic_flow_control_count: dwords[8],
-        macro_instruction_count: dwords[9],
-        temp_array_count: dwords[10],
-        array_instruction_count: dwords[11],
-        cut_instruction_count: dwords[12],
-        emit_instruction_count: dwords[13],
-        texture_normal_instructions: dwords[14],
-        texture_load_instructions: dwords[15],
-        texture_comp_instructions: dwords[16],
-        texture_bias_instructions: dwords[17],
-        texture_gradient_instructions: dwords[18],
-        mov_instruction_count: dwords[19],
-        movc_instruction_count: dwords[20],
-        conversion_instruction_count: dwords[21],
-        bitwise_instruction_count: dwords[22],
-        input_primitive: dwords[23],
-        gs_output_topology: dwords[24],
-        gs_max_output_vertex_count: dwords[25],
-        texture_gather_instructions: dwords[26],
-        texture_calculate_lod_instructions: dwords[27],
-        is_sample_frequency: dwords[28] != 0,
-        gs_instance_count: dwords[29],
-        control_points: dwords[30],
-        hs_output_primitive: dwords[31],
-        hs_partitioning: dwords[32],
-        tessellator_domain: dwords[33],
-        barrier_instructions: dwords[34],
-        interlocked_instructions: dwords[35],
-        texture_store_instructions: dwords[36],
-    })
+impl ShaderStats {
+    /// Parse a `STAT` payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChunkParseError::Invalid`] when the payload is neither 116
+    /// nor 148 bytes, or when `IsSampleFrequency` is neither 0 nor 1.
+    pub fn parse(data: &[u8]) -> Result<Self, ChunkParseError> {
+        let reader = Reader::new(CHUNK, data);
+        let layout = match reader.len() {
+            116 => ShaderStatsLayout::Legacy116,
+            148 => ShaderStatsLayout::Extended148,
+            _ => {
+                return Err(reader.invalid("payload", "the payload is neither 116 nor 148 bytes"));
+            }
+        };
+        let mut dwords = [0u32; MAX_DWORDS];
+        for (index, slot) in dwords.iter_mut().take(layout.dword_len()).enumerate() {
+            *slot = reader.u32("counter", index * WORD_LEN)?;
+        }
+        if dwords[SAMPLE_FREQUENCY_DWORD] > 1 {
+            return Err(reader.invalid("is sample frequency", "the value is neither 0 nor 1"));
+        }
+
+        Ok(Self {
+            layout,
+            instruction_count: dwords[0],
+            temp_register_count: dwords[1],
+            define_count: dwords[2],
+            declaration_count: dwords[3],
+            float_instruction_count: dwords[4],
+            int_instruction_count: dwords[5],
+            uint_instruction_count: dwords[6],
+            static_flow_control_count: dwords[7],
+            dynamic_flow_control_count: dwords[8],
+            macro_instruction_count: dwords[9],
+            temp_array_count: dwords[10],
+            array_instruction_count: dwords[11],
+            cut_instruction_count: dwords[12],
+            emit_instruction_count: dwords[13],
+            texture_normal_instructions: dwords[14],
+            texture_load_instructions: dwords[15],
+            texture_comp_instructions: dwords[16],
+            texture_bias_instructions: dwords[17],
+            texture_gradient_instructions: dwords[18],
+            mov_instruction_count: dwords[19],
+            movc_instruction_count: dwords[20],
+            conversion_instruction_count: dwords[21],
+            bitwise_instruction_count: dwords[22],
+            input_primitive: dwords[23],
+            gs_output_topology: dwords[24],
+            gs_max_output_vertex_count: dwords[25],
+            texture_gather_instructions: dwords[26],
+            texture_calculate_lod_instructions: dwords[27],
+            is_sample_frequency: dwords[28] != 0,
+            gs_instance_count: dwords[29],
+            control_points: dwords[30],
+            hs_output_primitive: dwords[31],
+            hs_partitioning: dwords[32],
+            tessellator_domain: dwords[33],
+            barrier_instructions: dwords[34],
+            interlocked_instructions: dwords[35],
+            texture_store_instructions: dwords[36],
+        })
+    }
 }
 
 impl ChunkWriter for ShaderStats {
     fn fourcc(&self) -> [u8; 4] {
-        *b"STAT"
+        CHUNK
     }
 
-    fn write_payload(&self) -> Result<alloc::vec::Vec<u8>, ChunkWriteError> {
+    fn write_payload(&self) -> Result<Vec<u8>, ChunkWriteError> {
         let dwords = [
             self.instruction_count,
             self.temp_register_count,
@@ -220,9 +244,9 @@ impl ChunkWriter for ShaderStats {
             self.texture_store_instructions,
         ];
 
-        let mut out = alloc::vec::Vec::with_capacity(self.layout.byte_len());
+        let mut out = Vec::with_capacity(self.layout.byte_len());
         for value in dwords.iter().take(self.layout.dword_len()) {
-            out.extend_from_slice(&value.to_le_bytes());
+            write_u32(&mut out, *value);
         }
         Ok(out)
     }
@@ -294,12 +318,12 @@ mod tests {
 
     #[test]
     fn all_extended_fields_have_their_wire_index() {
-        let mut bytes = alloc::vec::Vec::new();
+        let mut bytes = Vec::new();
         for value in 1u32..=37 {
-            bytes.extend_from_slice(&value.to_le_bytes());
+            write_u32(&mut bytes, value);
         }
-        bytes[28 * 4..29 * 4].copy_from_slice(&1u32.to_le_bytes());
-        let stats = parse_stat(&bytes).expect("valid extended STAT");
+        bytes[SAMPLE_FREQUENCY_DWORD * WORD_LEN..][..WORD_LEN].copy_from_slice(&1u32.to_le_bytes());
+        let stats = ShaderStats::parse(&bytes).expect("valid extended STAT");
         assert_eq!(stats.float_instruction_count, 5);
         assert_eq!(stats.texture_normal_instructions, 15);
         assert_eq!(stats.bitwise_instruction_count, 23);
@@ -313,8 +337,30 @@ mod tests {
     }
 
     #[test]
-    fn rejects_partial_or_dxil_stat_records() {
-        assert!(parse_stat(&[0; 120]).is_none());
-        assert!(parse_stat(&[0; 24]).is_none());
+    fn a_malformed_payload_gives_its_error() {
+        let mut sample_frequency = alloc::vec![0; 116];
+        sample_frequency[28 * 4] = 2;
+        let invalid = |field, rule| ChunkParseError::Invalid {
+            chunk: CHUNK,
+            field,
+            rule,
+        };
+        let size = invalid("payload", "the payload is neither 116 nor 148 bytes");
+        let cases = [
+            ("partial", alloc::vec![0; 120], size),
+            ("dxil header", alloc::vec![0; 24], size),
+            (
+                "sample frequency",
+                sample_frequency,
+                invalid("is sample frequency", "the value is neither 0 nor 1"),
+            ),
+        ];
+        for (name, bytes, expected) in cases {
+            assert_eq!(
+                ShaderStats::parse(&bytes).map(|_| ()),
+                Err(expected),
+                "row {name}"
+            );
+        }
     }
 }

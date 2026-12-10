@@ -1,0 +1,28 @@
+[package]
+name = "dxbc-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dxbc = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "container"
+path = "fuzz_targets/container.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[lints.rust]
+warnings = { level = "deny", priority = -2 }
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }

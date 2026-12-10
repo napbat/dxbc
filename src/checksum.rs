@@ -1,11 +1,15 @@
-//! DXBC container checksum — the 16-byte digest fxc stores in the container
-//! header (bytes 4..20). It is a *modified* MD5 over the container bytes that
-//! follow the hash field (offset 20 to end): standard MD5 transform, but the
-//! message length is placed at the **start** of the final block and a
-//! `(numBits >> 2) | 1` marker at the **end**, rather than MD5's tail padding.
+//! The checksum of a container: the 16-byte digest that `fxc` and `dxc`
+//! store in the header (bytes 4 to 20).
 //!
-//! Recomputing this lets reassembled (possibly edited) containers carry a
-//! valid checksum instead of a stale one.
+//! The digest is a modified MD5 over the bytes after the digest field, from
+//! offset 20 to the end of the container. The MD5 block function is the
+//! standard one. The last block differs: it holds the length in bits in its
+//! first word and `(bits >> 2) | 1` in its last word, in place of the MD5
+//! length at its end.
+
+use crate::container::{DIGEST_END, MAGIC};
+use crate::error::ContainerError;
+use crate::util::leading_magic;
 
 /// Per-round left-rotation amounts (standard MD5).
 #[rustfmt::skip]
@@ -75,32 +79,66 @@ fn transform(state: &mut [u32; 4], block: &[u8; 64]) {
     state[3] = state[3].wrapping_add(delta);
 }
 
-/// Compute the DXBC container checksum over `data` (the bytes after the header
-/// hash field, i.e. container offset 20 to end).
+/// Compute the checksum of the container `container`: the digest that
+/// belongs in bytes 4 to 20 of its header.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics when `data` is larger than the DXBC format's 32-bit length field.
-#[must_use]
-pub fn dxbc_checksum(data: &[u8]) -> [u8; 16] {
+/// Returns [`ContainerError::Magic`] when the bytes do not start with
+/// `DXBC`, [`ContainerError::Truncated`] when they end inside the digest,
+/// and [`ContainerError::TooLarge`] when the container is larger than its
+/// 32-bit size field states.
+pub fn checksum(container: &[u8]) -> Result<[u8; 16], ContainerError> {
+    checksum_of_body(body(container)?)
+}
+
+/// Write the checksum of the container `container` into its header, for
+/// example after an edit of a chunk.
+///
+/// # Errors
+///
+/// Returns the errors of [`checksum`].
+pub fn update_checksum(container: &mut [u8]) -> Result<(), ContainerError> {
+    let digest = checksum(container)?;
+    container[MAGIC.len()..DIGEST_END].copy_from_slice(&digest);
+    Ok(())
+}
+
+/// Return the bytes of `container` that the checksum covers.
+fn body(container: &[u8]) -> Result<&[u8], ContainerError> {
+    let found = leading_magic(container);
+    if found != MAGIC {
+        return Err(ContainerError::Magic { found });
+    }
+    container
+        .get(DIGEST_END..)
+        .ok_or(ContainerError::Truncated {
+            field: "digest",
+            offset: MAGIC.len(),
+            len: DIGEST_END - MAGIC.len(),
+            available: container.len(),
+        })
+}
+
+/// Compute the checksum over `data`, the bytes of a container after its
+/// digest.
+pub(crate) fn checksum_of_body(data: &[u8]) -> Result<[u8; 16], ContainerError> {
     let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    let byte_count = data.len();
-    let bit_count = u32::try_from(byte_count)
-        .expect("DXBC data length exceeds u32")
+    let bit_count = u32::try_from(data.len())
+        .map_err(|_| ContainerError::TooLarge {
+            field: "container size",
+        })?
         .wrapping_mul(8);
 
-    let whole = byte_count / 64;
-    for i in 0..whole {
-        let mut block = [0u8; 64];
-        block.copy_from_slice(&data[i * 64..i * 64 + 64]);
-        transform(&mut state, &block);
+    let (blocks, tail) = data.as_chunks::<64>();
+    for block in blocks {
+        transform(&mut state, block);
     }
 
-    let left = byte_count % 64;
-    let tail = &data[whole * 64..];
-
+    let left = tail.len();
+    let marker = ((bit_count >> 2) | 1).to_le_bytes();
     if left >= 56 {
-        // Not enough room: a padded block, then a length/marker block.
+        // No room for the length: a padded block, then a length block.
         let mut block = [0u8; 64];
         block[..left].copy_from_slice(tail);
         block[left] = 0x80;
@@ -108,59 +146,93 @@ pub fn dxbc_checksum(data: &[u8]) -> [u8; 16] {
 
         let mut last = [0u8; 64];
         last[0..4].copy_from_slice(&bit_count.to_le_bytes());
-        last[60..64].copy_from_slice(&((bit_count >> 2) | 1).to_le_bytes());
+        last[60..64].copy_from_slice(&marker);
         transform(&mut state, &last);
     } else {
-        // One final block: length at the front, data, 0x80, marker at the end.
+        // One last block: the length, the data, 0x80, and the marker.
         let mut block = [0u8; 64];
         block[0..4].copy_from_slice(&bit_count.to_le_bytes());
         block[4..4 + left].copy_from_slice(tail);
         block[4 + left] = 0x80;
-        block[60..64].copy_from_slice(&((bit_count >> 2) | 1).to_le_bytes());
+        block[60..64].copy_from_slice(&marker);
         transform(&mut state, &block);
     }
 
     let mut out = [0u8; 16];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *bytes = word.to_le_bytes();
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::dxbc_checksum;
+    use alloc::vec::Vec;
 
-    // Regression lock. Correctness of the algorithm itself is proven externally
-    // by reproducing all 1,152 real container hashes (examples/hash_check.rs);
-    // this guards against accidental changes to the transform.
+    use super::{checksum, checksum_of_body, update_checksum};
+    use crate::error::ContainerError;
+
+    /// A regression lock of the block function. The fixtures of
+    /// `tests/fixtures`, which `fxc` and `dxc` wrote, check the algorithm.
     #[test]
     fn known_answer() {
         let input = b"the quick brown fox jumps over the lazy dxbc container hash";
         assert_eq!(
-            dxbc_checksum(input),
-            [
+            checksum_of_body(input),
+            Ok([
                 0xa1, 0xb2, 0xd9, 0xd5, 0x15, 0x9d, 0x4d, 0xca, 0x96, 0x58, 0x58, 0x3e, 0x71, 0x02,
                 0xff, 0x1e,
-            ]
+            ])
         );
     }
 
+    /// Each length of the last block, below 56 bytes, from 56 bytes and a
+    /// whole number of blocks, gives its own digest.
     #[test]
-    fn each_tail_path_is_deterministic_and_input_sensitive() {
-        let a = dxbc_checksum(b"content-a");
-        assert_eq!(a, dxbc_checksum(b"content-a"));
-        assert_ne!(a, dxbc_checksum(b"content-b"));
-        // Exercise the < 56, >= 56, and exact-multiple-of-64 tail paths.
-        let mut hashes = alloc::vec::Vec::new();
+    fn each_tail_length_gives_its_own_digest() {
+        let mut digests = Vec::new();
         for len in [0usize, 55, 56, 63, 64, 119, 120, 128] {
-            let data: alloc::vec::Vec<u8> = (0..len)
-                .map(|i| u8::try_from(i).expect("test input length fits in u8"))
+            let data: Vec<u8> = (0..len)
+                .map(|i| u8::try_from(i % 251).expect("a byte"))
                 .collect();
-            let h = dxbc_checksum(&data);
-            assert_eq!(h, dxbc_checksum(&data), "len {len} not deterministic");
-            assert!(!hashes.contains(&h), "len {len} repeats a hash");
-            hashes.push(h);
+            let digest = checksum_of_body(&data).expect("the data is short");
+            assert!(!digests.contains(&digest), "len {len} repeats a digest");
+            digests.push(digest);
+        }
+    }
+
+    /// An update writes the digest that a check of the container then
+    /// accepts, and bytes that are not a container fail with their error.
+    #[test]
+    fn an_update_writes_the_checksum_and_other_bytes_fail() {
+        let mut container = b"DXBC".to_vec();
+        container.extend_from_slice(&[0; 16]);
+        container.extend_from_slice(b"the body");
+        update_checksum(&mut container).expect("the bytes are a container");
+        assert_eq!(
+            container[4..20],
+            checksum_of_body(b"the body").expect("the body is short")
+        );
+
+        let rows: [(&str, &[u8], ContainerError); 2] = [
+            (
+                "wrong magic",
+                b"DXBX the rest",
+                ContainerError::Magic { found: *b"DXBX" },
+            ),
+            (
+                "cut digest",
+                b"DXBC short",
+                ContainerError::Truncated {
+                    field: "digest",
+                    offset: 4,
+                    len: 16,
+                    available: 10,
+                },
+            ),
+        ];
+        for (name, bytes, expected) in rows {
+            assert_eq!(checksum(bytes), Err(expected), "{name}");
         }
     }
 }

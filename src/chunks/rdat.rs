@@ -1,42 +1,44 @@
-//! RDAT chunk — Runtime Data (SM6.1+).
+//! The `RDAT` chunk: the runtime data of a Shader Model 6 program, tables
+//! of the resources, the functions and the subobjects that the runtime reads.
 //!
-//! The RDAT chunk carries extended resource and function information for
-//! DXIL-based shaders. The binary format is a "table of parts":
-//!
-//!   - `RuntimeDataHeader { version, part_count }`,
-//!     followed by a `u32` offsets array, then each part at its offset.
-//!
-//! Each part has a `RuntimeDataPartHeader { type, size }` followed by data.
-//! Record-based parts (Resource, Function, Subobject, etc.) start with a
-//! `RuntimeDataTableHeader { record_count, record_stride }`.
+//! The layout is the one of DXC's `DxilRuntimeReflection.h`: the header
+//! `RuntimeDataHeader` (the version and the part count) and the offsets of
+//! the parts, then each part as a `RuntimeDataPartHeader` (the type and the
+//! size) and its data. A part of records starts with a
+//! `RuntimeDataTableHeader` (the record count and the record stride). The
+//! crate keeps each record as bytes.
 
-pub mod parse;
-pub mod types;
-pub mod write;
+mod parse;
+mod types;
+mod write;
 
-use alloc::vec::Vec;
 use core::fmt;
 
-use super::{ChunkWriteError, ChunkWriter};
-pub use types::RuntimeData;
+#[doc(inline)]
+pub use types::{Part, PartType, RuntimeData, RuntimeDataVersion};
 
-impl ChunkWriter for RuntimeData {
-    fn fourcc(&self) -> [u8; 4] {
-        *b"RDAT"
-    }
+/// The `FourCC` of the chunk.
+const CHUNK: [u8; 4] = *b"RDAT";
 
-    fn write_payload(&self) -> Result<Vec<u8>, ChunkWriteError> {
-        write::write_rdat(self)
-    }
-}
+/// The length in bytes of the header (`RuntimeDataHeader`): the version and
+/// the part count. The part offsets follow it.
+const HEADER_LEN: usize = 8;
+
+/// The length in bytes of a part header (`RuntimeDataPartHeader`): the part
+/// type and the part size.
+const PART_HEADER_LEN: usize = 8;
+
+/// The length in bytes of a record table header (`RuntimeDataTableHeader`):
+/// the record count and the record stride.
+const TABLE_HEADER_LEN: usize = 8;
 
 impl fmt::Display for RuntimeData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.version {
-            types::RuntimeDataVersion::V1_0 => {
+            RuntimeDataVersion::V1_0 => {
                 writeln!(f, "// Runtime Data (v1.0): {} part(s)", self.parts.len())?;
             }
-            types::RuntimeDataVersion::Newer(raw) => {
+            RuntimeDataVersion::Newer(raw) => {
                 writeln!(
                     f,
                     "// Runtime Data (0x{raw:08X}): {} part(s)",
@@ -46,22 +48,21 @@ impl fmt::Display for RuntimeData {
         }
         for (i, part) in self.parts.iter().enumerate() {
             match part {
-                types::RdatPart::StringBuffer(buf) => {
+                Part::StringBuffer(buf) => {
                     writeln!(f, "//   [{i}] StringBuffer ({} bytes)", buf.len())?;
                 }
-                types::RdatPart::IndexArrays(indices) => {
+                Part::IndexArrays(indices) => {
                     writeln!(f, "//   [{i}] IndexArrays ({} u32s)", indices.len())?;
                 }
-                types::RdatPart::RawBytes(buf) => {
+                Part::RawBytes(buf) => {
                     writeln!(f, "//   [{i}] RawBytes ({} bytes)", buf.len())?;
                 }
-                types::RdatPart::RecordTable {
+                Part::RecordTable {
                     part_type,
                     record_stride,
                     records,
                 } => {
-                    let name = types::PartType::from_u32(*part_type)
-                        .map_or("Unknown", types::PartType::name);
+                    let name = PartType::from_u32(*part_type).map_or("Unknown", PartType::name);
                     writeln!(
                         f,
                         "//   [{i}] {name} ({} records, stride {})",
@@ -69,7 +70,7 @@ impl fmt::Display for RuntimeData {
                         record_stride,
                     )?;
                 }
-                types::RdatPart::Unknown { part_type, data } => {
+                Part::Unknown { part_type, data } => {
                     writeln!(
                         f,
                         "//   [{i}] Unknown(0x{part_type:08X}) ({} bytes)",

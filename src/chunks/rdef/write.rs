@@ -1,36 +1,24 @@
-//! Canonical RDEF serialization and HLSL type spelling.
+//! The writer of an `RDEF` payload, which lays out the records and shares
+//! the strings and the types as `fxc` does.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::chunks::{ChunkWriteError, no_null, require, reserved, wire_u16};
-use crate::util::write_u32 as push_u32;
+use super::{
+    CBufferDef, CHUNK, HEADER_LEN, RD11_LEN, ResourceBinding, ResourceDef, SLOT_UNUSED, TypeDesc,
+    major_version,
+};
+use crate::chunks::{WORD_LEN, no_null, pad_words, require, reserved, wire_u16, wire_u32};
+use crate::util::write_u32;
+use crate::{ChunkWriteError, ChunkWriter};
 
-use super::{CBufferDef, ChunkWriter, ResourceBinding, ResourceDef, SLOT_UNUSED, TypeDesc};
+/// The byte with which `fxc` pads the records of an `RDEF` to a word.
+const FXC_PADDING: u8 = 0xAB;
 
-impl ResourceDef<'_> {
-    fn is_sm5(&self) -> bool {
-        ((self.target_version >> 8) & 0xFF) >= 5
-    }
-}
-
-/// The `FourCC` of the chunk, for the errors of the writer.
-const CHUNK: [u8; 4] = *b"RDEF";
-
-fn wire_u32(field: &'static str, value: usize) -> Result<u32, ChunkWriteError> {
-    crate::chunks::wire_u32(CHUNK, field, value)
-}
-
-fn patch_u32(out: &mut [u8], pos: usize, v: u32) {
-    out[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
-}
-
-/// Pad `out` to a 4-byte boundary with fxc's 0xAB fill byte.
-fn pad4(out: &mut Vec<u8>) {
-    while !out.len().is_multiple_of(4) {
-        out.push(0xAB);
-    }
+/// Write `value` over the word at `position` of `out`.
+fn patch_u32(out: &mut [u8], position: usize, value: u32) {
+    out[position..position + WORD_LEN].copy_from_slice(&value.to_le_bytes());
 }
 
 /// Intern a null-terminated string into a single content-deduped pool,
@@ -45,7 +33,7 @@ fn intern(
         return Ok(off);
     }
     no_null(CHUNK, field, s.as_bytes())?;
-    let off = wire_u32(field, out.len())?;
+    let off = wire_u32(CHUNK, field, out.len())?;
     out.extend_from_slice(s.as_bytes());
     out.push(0);
     pool.insert(String::from(s), off);
@@ -56,9 +44,6 @@ fn intern(
 /// non-array types (`elements == 0`) are de-duplicated by value; array types
 /// always get a fresh descriptor. Returns the assigned offset, placing the
 /// type's name string + descriptor at the current cursor on first emission.
-///
-/// Struct members are not laid out here, so types with members won't reproduce
-/// exactly — those RDEFs fall back to raw hex via the emit-time verification.
 fn place_type<'a>(
     out: &mut Vec<u8>,
     pool: &mut BTreeMap<String, u32>,
@@ -101,36 +86,36 @@ fn place_type<'a>(
                 true,
             )?);
         }
-        pad4(out);
-        let moff = wire_u32("type.members", out.len())?;
+        pad_words(out, FXC_PADDING);
+        let moff = wire_u32(CHUNK, "type.members", out.len())?;
         for (m, child) in td.members.iter().zip(child_offsets) {
             let mn = intern(out, pool, "member.name", &m.name)?;
-            push_u32(out, mn);
-            push_u32(out, child);
-            push_u32(out, m.offset);
+            write_u32(out, mn);
+            write_u32(out, child);
+            write_u32(out, m.offset);
         }
         moff
     };
-    pad4(out);
-    let off = wire_u32("type", out.len())?;
+    pad_words(out, FXC_PADDING);
+    let off = wire_u32(CHUNK, "type", out.len())?;
     let member_count = wire_u16(CHUNK, "type.members", td.members.len())?;
-    push_u32(out, u32::from(td.class) | (u32::from(td.var_type) << 16));
-    push_u32(out, u32::from(td.rows) | (u32::from(td.columns) << 16));
-    push_u32(
+    write_u32(out, u32::from(td.class) | (u32::from(td.var_type) << 16));
+    write_u32(out, u32::from(td.rows) | (u32::from(td.columns) << 16));
+    write_u32(
         out,
         u32::from(td.elements) | (u32::from(member_count) << 16),
     );
-    push_u32(out, member_off);
+    write_u32(out, member_off);
     if is_sm5 {
         match &td.sm5_extra {
             Some(e) => {
                 for x in e {
-                    push_u32(out, *x);
+                    write_u32(out, *x);
                 }
             }
             None => out.extend_from_slice(&[0u8; 16]),
         }
-        push_u32(out, name_off);
+        write_u32(out, name_off);
     }
     if dedup {
         placed.push((td.clone(), off));
@@ -156,17 +141,17 @@ fn write_bindings(
     let mut name_positions = Vec::with_capacity(bindings.len());
     for binding in bindings {
         name_positions.push(out.len());
-        push_u32(out, 0);
-        push_u32(out, binding.input_type);
-        push_u32(out, binding.return_type);
-        push_u32(out, binding.dimension);
-        push_u32(out, binding.sample_count);
-        push_u32(out, binding.bind_point);
-        push_u32(out, binding.bind_count);
-        push_u32(out, binding.flags);
+        write_u32(out, 0);
+        write_u32(out, binding.input_type);
+        write_u32(out, binding.return_type);
+        write_u32(out, binding.dimension);
+        write_u32(out, binding.sample_count);
+        write_u32(out, binding.bind_point);
+        write_u32(out, binding.bind_count);
+        write_u32(out, binding.flags);
         if stride == 40 {
-            push_u32(out, binding.space);
-            push_u32(out, binding.id);
+            write_u32(out, binding.space);
+            write_u32(out, binding.id);
         } else {
             // A 32-byte binding stores no register space and no range ID.
             reserved(CHUNK, "binding.space", binding.space)?;
@@ -187,12 +172,12 @@ fn write_constant_buffer_headers(
     section_position: usize,
 ) -> Result<Vec<usize>, ChunkWriteError> {
     if !buffers.is_empty() {
-        pad4(out);
+        pad_words(out, FXC_PADDING);
     }
     let section_offset = if buffers.is_empty() {
         0
     } else {
-        wire_u32("constant_buffers", out.len())?
+        wire_u32(CHUNK, "constant_buffers", out.len())?
     };
     patch_u32(out, section_position, section_offset);
 
@@ -200,13 +185,13 @@ fn write_constant_buffer_headers(
     let mut variable_positions = Vec::with_capacity(buffers.len());
     for buffer in buffers {
         name_positions.push(out.len());
-        push_u32(out, 0);
-        push_u32(out, wire_u32("variables", buffer.variables.len())?);
+        write_u32(out, 0);
+        write_u32(out, wire_u32(CHUNK, "variables", buffer.variables.len())?);
         variable_positions.push(out.len());
-        push_u32(out, 0);
-        push_u32(out, buffer.size);
-        push_u32(out, buffer.flags);
-        push_u32(out, buffer.cb_type);
+        write_u32(out, 0);
+        write_u32(out, buffer.size);
+        write_u32(out, buffer.flags);
+        write_u32(out, buffer.cb_type);
     }
     for (position, buffer) in name_positions.into_iter().zip(buffers) {
         let offset = intern(out, names, "constant_buffer.name", &buffer.name)?;
@@ -223,8 +208,8 @@ fn write_variable_sections<'a>(
     is_sm5: bool,
 ) -> Result<(), ChunkWriteError> {
     for (buffer, &section_position) in buffers.iter().zip(section_positions) {
-        pad4(out);
-        let section_offset = wire_u32("variables", out.len())?;
+        pad_words(out, FXC_PADDING);
+        let section_offset = wire_u32(CHUNK, "variables", out.len())?;
         patch_u32(out, section_position, section_offset);
 
         let mut name_positions = Vec::with_capacity(buffer.variables.len());
@@ -232,19 +217,19 @@ fn write_variable_sections<'a>(
         let mut default_positions = Vec::with_capacity(buffer.variables.len());
         for variable in &buffer.variables {
             name_positions.push(out.len());
-            push_u32(out, 0);
-            push_u32(out, variable.offset);
-            push_u32(out, variable.size);
-            push_u32(out, variable.flags);
+            write_u32(out, 0);
+            write_u32(out, variable.offset);
+            write_u32(out, variable.size);
+            write_u32(out, variable.flags);
             type_positions.push(out.len());
-            push_u32(out, 0);
+            write_u32(out, 0);
             default_positions.push(out.len());
-            push_u32(out, 0);
+            write_u32(out, 0);
             if is_sm5 {
-                push_u32(out, variable.texture_start.unwrap_or(SLOT_UNUSED));
-                push_u32(out, variable.texture_size.unwrap_or(0));
-                push_u32(out, variable.sampler_start.unwrap_or(SLOT_UNUSED));
-                push_u32(out, variable.sampler_size.unwrap_or(0));
+                write_u32(out, variable.texture_start.unwrap_or(SLOT_UNUSED));
+                write_u32(out, variable.texture_size.unwrap_or(0));
+                write_u32(out, variable.sampler_start.unwrap_or(SLOT_UNUSED));
+                write_u32(out, variable.sampler_size.unwrap_or(0));
             }
         }
         write_variable_data(
@@ -293,8 +278,8 @@ fn write_variable_data<'a>(
         } else if let Some(&offset) = pools.default_values.get(variable.default_value.as_ref()) {
             patch_u32(out, default_position, offset);
         } else {
-            pad4(out);
-            let offset = wire_u32("variable.default_value", out.len())?;
+            pad_words(out, FXC_PADDING);
+            let offset = wire_u32(CHUNK, "variable.default_value", out.len())?;
             out.extend_from_slice(&variable.default_value);
             pools
                 .default_values
@@ -305,27 +290,23 @@ fn write_variable_data<'a>(
     Ok(())
 }
 
-pub(super) fn write_rdef_canonical(rdef: &ResourceDef<'_>) -> Result<Vec<u8>, ChunkWriteError> {
-    let is_sm5 = rdef.is_sm5();
+/// Serialize an `RDEF` payload in the layout of `fxc`.
+pub(super) fn canonical(rdef: &ResourceDef<'_>) -> Result<Vec<u8>, ChunkWriteError> {
+    let is_sm5 = major_version(rdef.target_version) >= 5;
     require(
         CHUNK,
         "rd11",
         is_sm5 == rdef.rd11.is_some(),
         "a shader model 5 chunk has an RD11 header, and only such a chunk",
     )?;
-    let rd11_size: u32 = if rdef.rd11.is_some() { 32 } else { 0 };
+    let rd11_len = if rdef.rd11.is_some() { RD11_LEN } else { 0 };
     let binding_stride = match rdef.rd11 {
         None => 32,
         Some(header) => {
             require(
                 CHUNK,
                 "rd11",
-                header.header_size == 60
-                    && header.constant_buffer_stride == 24
-                    && matches!(header.resource_binding_stride, 32 | 40)
-                    && header.variable_stride == 40
-                    && header.type_stride == 36
-                    && header.member_stride == 12,
+                header.has_rd11_sizes(),
                 "the RD11 header states the sizes of the RD11 layout",
             )?;
             if header.resource_binding_stride == 40 {
@@ -338,21 +319,24 @@ pub(super) fn write_rdef_canonical(rdef: &ResourceDef<'_>) -> Result<Vec<u8>, Ch
     let mut out: Vec<u8> = Vec::new();
     let mut pools = RdefPools::default();
 
-    push_u32(
+    write_u32(
         &mut out,
-        wire_u32("constant_buffers", rdef.constant_buffers.len())?,
+        wire_u32(CHUNK, "constant_buffers", rdef.constant_buffers.len())?,
     );
     let buffer_section_position = out.len();
-    push_u32(&mut out, 0);
-    push_u32(&mut out, wire_u32("bindings", rdef.bindings.len())?);
-    push_u32(&mut out, 28 + rd11_size);
-    push_u32(&mut out, rdef.target_version);
-    push_u32(&mut out, rdef.compile_flags);
+    write_u32(&mut out, 0);
+    write_u32(&mut out, wire_u32(CHUNK, "bindings", rdef.bindings.len())?);
+    write_u32(
+        &mut out,
+        wire_u32(CHUNK, "bindings", HEADER_LEN + rd11_len)?,
+    );
+    write_u32(&mut out, rdef.target_version);
+    write_u32(&mut out, rdef.compile_flags);
     let creator_position = out.len();
-    push_u32(&mut out, 0);
+    write_u32(&mut out, 0);
     if let Some(rd11) = rdef.rd11 {
         for value in rd11.to_words() {
-            push_u32(&mut out, value);
+            write_u32(&mut out, value);
         }
     }
 
@@ -382,7 +366,7 @@ pub(super) fn write_rdef_canonical(rdef: &ResourceDef<'_>) -> Result<Vec<u8>, Ch
         &rdef.creator,
     )?;
     patch_u32(&mut out, creator_position, creator_offset);
-    pad4(&mut out);
+    pad_words(&mut out, FXC_PADDING);
     Ok(out)
 }
 
@@ -392,12 +376,10 @@ impl ChunkWriter for ResourceDef<'_> {
     }
 
     fn write_payload(&self) -> Result<Vec<u8>, ChunkWriteError> {
-        let canonical = write_rdef_canonical(self)?;
-        if self.original_canonical.as_deref() == Some(canonical.as_slice())
-            && let Some(original) = &self.original_data
-        {
-            return Ok(original.to_vec());
-        }
-        Ok(canonical)
+        let canonical = canonical(self)?;
+        Ok(match &self.original {
+            Some(original) => original.write(canonical),
+            None => canonical,
+        })
     }
 }

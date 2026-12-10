@@ -1,6 +1,8 @@
-//! RDAT types — Runtime Data (SM6.1+) structures.
+//! The types of the runtime data of an `RDAT` chunk.
 
 use alloc::vec::Vec;
+
+use crate::chunks::Original;
 
 /// Runtime-data container version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,8 +14,9 @@ pub enum RuntimeDataVersion {
 }
 
 impl RuntimeDataVersion {
-    /// Decode an RDAT version. DXC rejects versions older than 1.0 and accepts
-    /// newer values additively.
+    /// Return the RDAT version of a raw value, or `None` for a pre-release
+    /// value. DXC rejects versions older than 1.0 and accepts newer values
+    /// additively.
     #[must_use]
     pub fn from_u32(value: u32) -> Option<Self> {
         match value {
@@ -23,7 +26,7 @@ impl RuntimeDataVersion {
         }
     }
 
-    /// Encode the raw version value.
+    /// Return the raw version value.
     #[must_use]
     pub fn to_u32(self) -> u32 {
         match self {
@@ -90,7 +93,7 @@ pub enum PartType {
 }
 
 impl PartType {
-    /// Converts a raw `u32` part type value to the corresponding variant.
+    /// Return the part type of a raw `u32` value, or `None` for an unknown one.
     #[must_use]
     pub fn from_u32(v: u32) -> Option<Self> {
         Some(match v {
@@ -123,7 +126,7 @@ impl PartType {
         })
     }
 
-    /// Whether this part type uses the record-table layout
+    /// Return whether this part type uses the record-table layout
     /// (`RuntimeDataTableHeader` { count, stride } followed by records).
     #[must_use]
     pub fn is_record_table(self) -> bool {
@@ -153,7 +156,7 @@ impl PartType {
         )
     }
 
-    /// Returns the display name string for this part type.
+    /// Return the display name string for this part type.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -188,7 +191,7 @@ impl PartType {
 
 /// A parsed RDAT part.
 #[derive(Debug, Clone)]
-pub enum RdatPart {
+pub enum Part {
     /// Shared string buffer (null-terminated UTF-8 strings).
     StringBuffer(Vec<u8>),
     /// Index arrays — a sequence of u32 values. Each "row" is accessed via
@@ -215,17 +218,25 @@ pub enum RdatPart {
     },
 }
 
-/// Fully parsed RDAT (Runtime Data) chunk.
+/// The runtime data of an `RDAT` chunk.
 #[derive(Debug, Clone)]
 pub struct RuntimeData {
     /// RDAT layout version.
     pub version: RuntimeDataVersion,
     /// Parsed parts in order.
-    pub parts: Vec<RdatPart>,
-    /// Original payload retained for a layout-preserving no-op rewrite.
-    #[doc(hidden)]
-    pub original_data: Option<Vec<u8>>,
-    /// Canonical encoding of the semantic state at parse time.
-    #[doc(hidden)]
-    pub original_canonical: Option<Vec<u8>>,
+    pub parts: Vec<Part>,
+    pub(super) original: Option<Original<'static>>,
+}
+
+impl RuntimeData {
+    /// Return the runtime data of `parts`, which writes in the canonical
+    /// layout.
+    #[must_use]
+    pub fn new(version: RuntimeDataVersion, parts: Vec<Part>) -> Self {
+        Self {
+            version,
+            parts,
+            original: None,
+        }
+    }
 }

@@ -26,7 +26,8 @@ use miniz_oxide::inflate::core::inflate_flags::{
 };
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 
-use crate::chunks::dxil::parse_dxil;
+use crate::chunks::dxil;
+use crate::util::widen;
 
 mod fssm;
 mod layout;
@@ -137,6 +138,20 @@ pub struct NativeCode {
 }
 
 impl NativeCode {
+    /// Read the native code of the `DXIL` chunk payload `chunk`.
+    ///
+    /// Returns `Ok(None)` when the chunk holds no `XDAT` table, as the
+    /// `DXIL` chunk of a PC compiler does.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`NativeError`] when the table, an entry, an `XBCH` block
+    /// or an `FSSM` blob is cut, has a wrong magic number, or does not
+    /// inflate.
+    pub fn parse(chunk: &[u8]) -> Result<Option<Self>, NativeError> {
+        parse_native(chunk)
+    }
+
     /// Return the bytes of the `XDAT` table itself (header and entries), as
     /// offsets from the start of the `DXIL` chunk.
     #[must_use]
@@ -334,17 +349,9 @@ impl fmt::Display for NativeError {
 
 impl core::error::Error for NativeError {}
 
-/// Read the native code of the `DXIL` chunk `chunk`.
-///
-/// Returns `Ok(None)` when the chunk holds no `XDAT` table, as a `DXIL` chunk
-/// of a PC compiler does.
-///
-/// # Errors
-///
-/// Returns a [`NativeError`] when the table, an entry, an `XBCH` block or an
-/// `FSSM` blob is cut, has a wrong magic number, or does not inflate.
-pub fn parse_native(chunk: &[u8]) -> Result<Option<NativeCode>, NativeError> {
-    let has_table = parse_dxil(chunk).is_some()
+/// Read the native code of the `DXIL` chunk `chunk` ([`NativeCode::parse`]).
+fn parse_native(chunk: &[u8]) -> Result<Option<NativeCode>, NativeError> {
+    let has_table = dxil::Program::holds(chunk)
         && chunk.get(XDAT_AT..XDAT_AT + 4) == Some(XDAT_MAGIC.as_slice());
     if !has_table {
         return Ok(None);
@@ -424,12 +431,6 @@ fn inflate(entry: usize, stream: &[u8], len: usize) -> Result<Vec<u8>, NativeErr
         _ => InflateFailure::Corrupt,
     };
     Err(NativeError::Inflate { entry, failure })
-}
-
-/// Widen a `u32` offset or length of the file to `usize`. A value above
-/// `usize::MAX` saturates, so the bounds check refuses it.
-pub(crate) fn widen(value: u32) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 /// Return `len` bytes of `bytes` at `offset`, or the bounds error of `part`.

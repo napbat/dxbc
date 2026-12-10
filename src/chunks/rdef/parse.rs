@@ -1,24 +1,33 @@
-//! Strict parser for the versioned RDEF binary layout.
+//! The parser of an `RDEF` payload.
 
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use crate::util::{read_cstring_checked, read_u32};
-
-use super::write::write_rdef_canonical;
+use super::write::canonical;
 use super::{
-    CBufferDef, CBufferVariable, MemberDesc, Rd11Header, ResourceBinding, ResourceDef,
-    ResourceDimension, ResourceInputType, TypeDesc,
+    CBufferDef, CBufferVariable, CHUNK, HEADER_LEN, MemberDesc, RD11_LEN, Rd11Header,
+    ResourceBinding, ResourceDef, ResourceDimension, ResourceInputType, TypeDesc, major_version,
 };
+use crate::ChunkParseError;
+use crate::chunks::{Original, Reader, WORD_LEN};
+use crate::util::widen;
 
-fn record_base(data: &[u8], offset: usize, index: usize, stride: usize) -> Option<usize> {
-    let base = offset.checked_add(index.checked_mul(stride)?)?;
-    let end = base.checked_add(stride)?;
-    (end <= data.len()).then_some(base)
-}
+/// The identifiers of the RD11 header that `fxc` writes: `RD11` and the
+/// variant of the Direct3D 11 effects compiler.
+const RD11_IDENTIFIERS: [u32; 2] = [0x3131_4452, 0x2544_1313];
 
+/// The deepest nesting of member types that the parser follows. `fxc`
+/// nests a struct type once per level of the HLSL source, so real shaders
+/// stay far below this bound; it stops a crafted chain of types from
+/// exhausting the stack.
+const MAX_TYPE_DEPTH: usize = 64;
+
+/// The bits of the input flags of a resource binding (`D3D_SHADER_INPUT_FLAGS`).
+const BINDING_FLAG_BITS: u32 = 0x1f;
+
+/// The record sizes of one RDEF layout, in bytes.
 #[derive(Clone, Copy)]
-struct RdefLayout {
+struct Layout {
     constant_buffer_stride: usize,
     resource_binding_stride: usize,
     variable_stride: usize,
@@ -27,307 +36,312 @@ struct RdefLayout {
     is_sm5: bool,
 }
 
+impl Layout {
+    /// The Shader Model 4 layout, which has no RD11 header.
+    const SM4: Self = Self {
+        constant_buffer_stride: 24,
+        resource_binding_stride: 32,
+        variable_stride: 24,
+        type_stride: 16,
+        member_stride: 12,
+        is_sm5: false,
+    };
+
+    /// The Shader Model 5 layout with the resource binding stride of its
+    /// RD11 header.
+    const fn sm5(resource_binding_stride: usize) -> Self {
+        Self {
+            constant_buffer_stride: 24,
+            resource_binding_stride,
+            variable_stride: 40,
+            type_stride: 36,
+            member_stride: 12,
+            is_sm5: true,
+        }
+    }
+}
+
+/// Check that `count` records of `stride` bytes from `offset` fit in the
+/// payload. An empty array fits at any offset: `fxc` leaves the offset of an
+/// empty array as it is.
+fn records(
+    reader: Reader<'_>,
+    field: &'static str,
+    offset: usize,
+    count: usize,
+    stride: usize,
+) -> Result<(), ChunkParseError> {
+    if count != 0 {
+        reader.records(field, offset, count, stride)?;
+    }
+    Ok(())
+}
+
+impl<'a> ResourceDef<'a> {
+    /// Parse an `RDEF` payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChunkParseError::Truncated`] when a header, a record, a
+    /// string or a default value does not fit,
+    /// [`ChunkParseError::Unsupported`] when the target version is neither
+    /// Shader Model 4 nor 5 or the RD11 identifier is unknown, and
+    /// [`ChunkParseError::Invalid`] when a field breaks a rule of the
+    /// format.
+    pub fn parse(data: &'a [u8]) -> Result<Self, ChunkParseError> {
+        let reader = Reader::new(CHUNK, data);
+        let cb_count = reader.size("constant buffer count", 0)?;
+        let cb_offset = reader.size("constant buffer offset", 4)?;
+        let binding_count = reader.size("resource binding count", 8)?;
+        let binding_offset = reader.size("resource binding offset", 12)?;
+        let target_version = reader.u32("target version", 16)?;
+        let compile_flags = reader.u32("compile flags", 20)?;
+        let creator_offset = reader.size("creator offset", 24)?;
+
+        let major_version = major_version(target_version);
+        if !matches!(major_version, 4 | 5) {
+            return Err(reader.unsupported("target version", u64::from(major_version)));
+        }
+        let creator = Cow::Borrowed(reader.c_str("creator", creator_offset)?);
+
+        let rd11 = if major_version == 5 {
+            Some(parse_rd11(reader)?)
+        } else {
+            None
+        };
+        let layout = match rd11 {
+            None => Layout::SM4,
+            Some(header) if header.resource_binding_stride == 40 => Layout::sm5(40),
+            Some(_) => Layout::sm5(32),
+        };
+
+        let bindings = parse_bindings(reader, binding_count, binding_offset, layout)?;
+        let constant_buffers = parse_constant_buffers(reader, cb_count, cb_offset, layout)?;
+
+        let mut resource_def = ResourceDef {
+            constant_buffers,
+            bindings,
+            creator,
+            target_version,
+            compile_flags,
+            rd11,
+            original: None,
+        };
+        resource_def.original = Some(Original::new(&reader, canonical(&resource_def))?);
+        Ok(resource_def)
+    }
+}
+
+/// Parse the RD11 header of a Shader Model 5 RDEF and check that it states
+/// the sizes of the RD11 layout.
+fn parse_rd11(reader: Reader<'_>) -> Result<Rd11Header, ChunkParseError> {
+    let bytes = reader.bytes("RD11 header", HEADER_LEN, RD11_LEN)?;
+    let mut words = [0u32; 8];
+    for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<WORD_LEN>().0) {
+        *word = u32::from_le_bytes(*chunk);
+    }
+    let header = Rd11Header::from_words(words);
+    if !RD11_IDENTIFIERS.contains(&header.identifier) {
+        return Err(reader.unsupported("RD11 identifier", u64::from(header.identifier)));
+    }
+    if !header.has_rd11_sizes() {
+        return Err(reader.invalid(
+            "RD11 header",
+            "a size or a stride differs from the RD11 layout",
+        ));
+    }
+    Ok(header)
+}
+
 fn parse_bindings(
-    data: &[u8],
+    reader: Reader<'_>,
     count: usize,
     offset: usize,
-    stride: usize,
-) -> Option<Vec<ResourceBinding<'_>>> {
-    if stride < 32 || !stride.is_multiple_of(4) || matches!(stride, 33..=39) {
-        return None;
-    }
-    let mut bindings = Vec::new();
-    for index in 0..count {
-        let base = record_base(data, offset, index, stride)?;
-        let name_offset = usize::try_from(read_u32(data, base)?).ok()?;
-        let input_type = read_u32(data, base + 4)?;
-        let dimension = read_u32(data, base + 12)?;
-        let flags = read_u32(data, base + 28)?;
-        if ResourceInputType::from_u32(input_type).is_none()
-            || ResourceDimension::from_u32(dimension).is_none()
-            || flags & !0x1f != 0
-        {
-            return None;
+    layout: Layout,
+) -> Result<Vec<ResourceBinding<'_>>, ChunkParseError> {
+    let stride = layout.resource_binding_stride;
+    records(reader, "resource bindings", offset, count, stride)?;
+    let mut bindings = Vec::with_capacity(count);
+    for record in 0..count {
+        let base = offset + record * stride;
+        let name_offset = reader.size("resource binding name offset", base)?;
+        let input_type = reader.u32("resource input type", base + 4)?;
+        let dimension = reader.u32("resource dimension", base + 12)?;
+        let flags = reader.u32("resource binding flags", base + 28)?;
+        if ResourceInputType::from_u32(input_type).is_none() {
+            return Err(reader.unsupported("resource input type", u64::from(input_type)));
         }
+        if ResourceDimension::from_u32(dimension).is_none() {
+            return Err(reader.unsupported("resource dimension", u64::from(dimension)));
+        }
+        if flags & !BINDING_FLAG_BITS != 0 {
+            return Err(reader.invalid(
+                "resource binding flags",
+                "the flags set a bit that names no input flag",
+            ));
+        }
+        let (space, id) = if stride >= 40 {
+            (
+                reader.u32("register space", base + 32)?,
+                reader.u32("resource id", base + 36)?,
+            )
+        } else {
+            (0, 0)
+        };
         bindings.push(ResourceBinding {
-            name: Cow::Borrowed(read_cstring_checked(data, name_offset)?),
+            name: Cow::Borrowed(reader.c_str("resource binding name", name_offset)?),
             input_type,
-            return_type: read_u32(data, base + 8)?,
+            return_type: reader.u32("resource return type", base + 8)?,
             dimension,
-            sample_count: read_u32(data, base + 16)?,
-            bind_point: read_u32(data, base + 20)?,
-            bind_count: read_u32(data, base + 24)?,
+            sample_count: reader.u32("sample count", base + 16)?,
+            bind_point: reader.u32("bind point", base + 20)?,
+            bind_count: reader.u32("bind count", base + 24)?,
             flags,
-            space: if stride >= 40 {
-                read_u32(data, base + 32)?
-            } else {
-                0
-            },
-            id: if stride >= 40 {
-                read_u32(data, base + 36)?
-            } else {
-                0
-            },
+            space,
+            id,
         });
     }
-    Some(bindings)
+    Ok(bindings)
 }
 
 fn parse_variables(
-    data: &[u8],
+    reader: Reader<'_>,
     count: usize,
     offset: usize,
-    layout: RdefLayout,
-) -> Option<Vec<CBufferVariable<'_>>> {
-    if layout.variable_stride < if layout.is_sm5 { 40 } else { 24 }
-        || !layout.variable_stride.is_multiple_of(4)
-    {
-        return None;
-    }
-    let mut variables = Vec::new();
-    for index in 0..count {
-        let base = record_base(data, offset, index, layout.variable_stride)?;
-        let name_offset = usize::try_from(read_u32(data, base)?).ok()?;
-        let variable_offset = read_u32(data, base + 4)?;
-        let size = read_u32(data, base + 8)?;
-        let flags = read_u32(data, base + 12)?;
-        let type_offset = usize::try_from(read_u32(data, base + 16)?).ok()?;
-        let default_offset = usize::try_from(read_u32(data, base + 20)?).ok()?;
+    layout: Layout,
+) -> Result<Vec<CBufferVariable<'_>>, ChunkParseError> {
+    let stride = layout.variable_stride;
+    records(reader, "variables", offset, count, stride)?;
+    let mut variables = Vec::with_capacity(count);
+    for record in 0..count {
+        let base = offset + record * stride;
+        let name_offset = reader.size("variable name offset", base)?;
+        let size = reader.u32("variable size", base + 8)?;
+        let type_offset = reader.size("variable type offset", base + 16)?;
+        let default_offset = reader.size("default value offset", base + 20)?;
         let (texture_start, texture_size, sampler_start, sampler_size) = if layout.is_sm5 {
             (
-                Some(read_u32(data, base + 24)?),
-                Some(read_u32(data, base + 28)?),
-                Some(read_u32(data, base + 32)?),
-                Some(read_u32(data, base + 36)?),
+                Some(reader.u32("texture start", base + 24)?),
+                Some(reader.u32("texture size", base + 28)?),
+                Some(reader.u32("sampler start", base + 32)?),
+                Some(reader.u32("sampler size", base + 36)?),
             )
         } else {
             (None, None, None, None)
         };
         let default_value = if default_offset == 0 {
-            Cow::Borrowed(&[][..])
+            &[][..]
         } else {
-            let default_size = usize::try_from(size).ok()?;
-            let default_end = default_offset.checked_add(default_size)?;
-            Cow::Borrowed(data.get(default_offset..default_end)?)
+            reader.bytes("default value", default_offset, widen(size))?
         };
         let mut path = Vec::new();
         variables.push(CBufferVariable {
-            name: Cow::Borrowed(read_cstring_checked(data, name_offset)?),
-            offset: variable_offset,
+            name: Cow::Borrowed(reader.c_str("variable name", name_offset)?),
+            offset: reader.u32("variable offset", base + 4)?,
             size,
-            flags,
-            var_type: parse_type_desc(data, type_offset, layout, &mut path, 0)?,
-            default_value,
+            flags: reader.u32("variable flags", base + 12)?,
+            var_type: parse_type_desc(reader, type_offset, layout, &mut path)?,
+            default_value: Cow::Borrowed(default_value),
             texture_start,
             texture_size,
             sampler_start,
             sampler_size,
         });
     }
-    Some(variables)
+    Ok(variables)
 }
 
 fn parse_constant_buffers(
-    data: &[u8],
+    reader: Reader<'_>,
     count: usize,
     offset: usize,
-    layout: RdefLayout,
-) -> Option<Vec<CBufferDef<'_>>> {
-    if layout.constant_buffer_stride < 24 || !layout.constant_buffer_stride.is_multiple_of(4) {
-        return None;
-    }
-    let mut buffers = Vec::new();
-    for index in 0..count {
-        let base = record_base(data, offset, index, layout.constant_buffer_stride)?;
-        let name_offset = usize::try_from(read_u32(data, base)?).ok()?;
-        let variable_count = usize::try_from(read_u32(data, base + 4)?).ok()?;
-        let variable_offset = usize::try_from(read_u32(data, base + 8)?).ok()?;
-        let size = read_u32(data, base + 12)?;
-        let flags = read_u32(data, base + 16)?;
-        let buffer_type = read_u32(data, base + 20)?;
-        let variables = parse_variables(data, variable_count, variable_offset, layout)?;
+    layout: Layout,
+) -> Result<Vec<CBufferDef<'_>>, ChunkParseError> {
+    let stride = layout.constant_buffer_stride;
+    records(reader, "constant buffers", offset, count, stride)?;
+    let mut buffers = Vec::with_capacity(count);
+    for record in 0..count {
+        let base = offset + record * stride;
+        let name_offset = reader.size("constant buffer name offset", base)?;
+        let variable_count = reader.size("variable count", base + 4)?;
+        let variable_offset = reader.size("variable offset", base + 8)?;
+        let size = reader.u32("constant buffer size", base + 12)?;
+        let flags = reader.u32("constant buffer flags", base + 16)?;
+        let buffer_type = reader.u32("constant buffer type", base + 20)?;
+        let variables = parse_variables(reader, variable_count, variable_offset, layout)?;
         buffers.push(CBufferDef {
-            name: Cow::Borrowed(read_cstring_checked(data, name_offset)?),
+            name: Cow::Borrowed(reader.c_str("constant buffer name", name_offset)?),
             variables,
             size,
             flags,
             cb_type: buffer_type,
         });
     }
-    Some(buffers)
+    Ok(buffers)
 }
 
-/// Parse an RDEF chunk.
-///
-/// RDEF header layout (28 bytes):
-///   0: u32 `constant_buffer_count`
-///   4: u32 `constant_buffer_offset`
-///   8: u32 `bound_resource_count`
-///  12: u32 `bound_resource_offset`
-///  16: u32 `target_version`  (minor | major<<8 | type<<16)
-///  20: u32 flags
-///  24: u32 `creator_offset`
-#[must_use]
-pub fn parse_rdef(data: &[u8]) -> Option<ResourceDef<'_>> {
-    if data.len() < 28 {
-        return None;
-    }
-
-    let cb_count = usize::try_from(read_u32(data, 0)?).ok()?;
-    let cb_offset = usize::try_from(read_u32(data, 4)?).ok()?;
-    let binding_count = usize::try_from(read_u32(data, 8)?).ok()?;
-    let binding_offset = usize::try_from(read_u32(data, 12)?).ok()?;
-    let target_version = read_u32(data, 16)?;
-    let compile_flags = read_u32(data, 20)?;
-
-    // SM5 uses 40-byte variable descriptors; SM4 uses 24-byte.
-    let major_version = (target_version >> 8) & 0xFF;
-    let is_sm5 = major_version == 5;
-    if !matches!(major_version, 4 | 5) {
-        return None;
-    }
-
-    // Creator string (at offset 24 in the RDEF header)
-    let creator_off = usize::try_from(read_u32(data, 24)?).ok()?;
-    let creator = Cow::Borrowed(read_cstring_checked(data, creator_off)?);
-
-    // SM5 has an RD11 sub-header (8 u32s = 32 bytes) after the main header.
-    let rd11 = if is_sm5 {
-        if data.len() < 60 {
-            return None;
-        }
-        let mut words = [0u32; 8];
-        for (index, word) in words.iter_mut().enumerate() {
-            *word = read_u32(data, 28 + index * 4)?;
-        }
-        let header = Rd11Header::from_words(words);
-        if !matches!(header.identifier, 0x3131_4452 | 0x2544_1313)
-            || header.header_size != 60
-            || header.constant_buffer_stride != 24
-            || !matches!(header.resource_binding_stride, 32 | 40)
-            || header.variable_stride != 40
-            || header.type_stride != 36
-            || header.member_stride != 12
-        {
-            return None;
-        }
-        Some(header)
-    } else {
-        None
-    };
-
-    let layout = match rd11 {
-        None => RdefLayout {
-            constant_buffer_stride: 24,
-            resource_binding_stride: 32,
-            variable_stride: 24,
-            type_stride: 16,
-            member_stride: 12,
-            is_sm5: false,
-        },
-        Some(header) => RdefLayout {
-            constant_buffer_stride: usize::try_from(header.constant_buffer_stride).ok()?,
-            resource_binding_stride: usize::try_from(header.resource_binding_stride).ok()?,
-            variable_stride: usize::try_from(header.variable_stride).ok()?,
-            type_stride: usize::try_from(header.type_stride).ok()?,
-            member_stride: usize::try_from(header.member_stride).ok()?,
-            is_sm5: true,
-        },
-    };
-
-    let bindings = parse_bindings(
-        data,
-        binding_count,
-        binding_offset,
-        layout.resource_binding_stride,
-    )?;
-    let constant_buffers = parse_constant_buffers(data, cb_count, cb_offset, layout)?;
-
-    let mut resource_def = ResourceDef {
-        constant_buffers,
-        bindings,
-        creator,
-        target_version,
-        compile_flags,
-        rd11,
-        original_data: None,
-        original_canonical: None,
-    };
-    // The parser checks the rules of the writer, so a parsed value always
-    // writes. A value that does not write is no valid chunk.
-    resource_def.original_canonical = Some(write_rdef_canonical(&resource_def).ok()?);
-    resource_def.original_data = Some(Cow::Borrowed(data));
-    Some(resource_def)
-}
-
-/// Parse a type descriptor at `offset` within the RDEF chunk data.
+/// Parse a type descriptor at `offset`. `path` holds the offsets of the
+/// types that contain it, so a type that contains itself is an error.
 fn parse_type_desc<'a>(
-    data: &'a [u8],
+    reader: Reader<'a>,
     offset: usize,
-    layout: RdefLayout,
+    layout: Layout,
     path: &mut Vec<usize>,
-    depth: usize,
-) -> Option<TypeDesc<'a>> {
-    if depth > 64 || path.contains(&offset) {
-        return None;
+) -> Result<TypeDesc<'a>, ChunkParseError> {
+    if path.len() > MAX_TYPE_DEPTH {
+        return Err(reader.invalid("member type offset", "the types nest deeper than 64 levels"));
     }
-    let end = offset.checked_add(layout.type_stride)?;
-    if end > data.len() {
-        return None;
+    if path.contains(&offset) {
+        return Err(reader.invalid("member type offset", "a type contains itself"));
     }
+    reader.bytes("type", offset, layout.type_stride)?;
     path.push(offset);
-    let class_type = read_u32(data, offset)?;
-    let rows_cols = read_u32(data, offset + 4)?;
-    let elems_members = read_u32(data, offset + 8)?;
-    let member_offset = usize::try_from(read_u32(data, offset + 12)?).ok()?;
-
-    let class = (class_type & 0xFFFF) as u16;
-    let var_type = (class_type >> 16) as u16;
-    let rows = (rows_cols & 0xFFFF) as u16;
-    let columns = (rows_cols >> 16) as u16;
-    let elements = (elems_members & 0xFFFF) as u16;
-    let member_count = (elems_members >> 16) as u16;
+    let [class, var_type] = halves(reader.u32("type class", offset)?);
+    let [rows, columns] = halves(reader.u32("type rows and columns", offset + 4)?);
+    let [elements, member_count] = halves(reader.u32("type elements and members", offset + 8)?);
+    let member_offset = reader.size("member offset", offset + 12)?;
 
     let sm5_extra = if layout.is_sm5 {
         Some([
-            read_u32(data, offset + 16)?,
-            read_u32(data, offset + 20)?,
-            read_u32(data, offset + 24)?,
-            read_u32(data, offset + 28)?,
+            reader.u32("type extra", offset + 16)?,
+            reader.u32("type extra", offset + 20)?,
+            reader.u32("type extra", offset + 24)?,
+            reader.u32("type extra", offset + 28)?,
         ])
     } else {
         None
     };
 
-    // Parse member descriptors (12 bytes each: name_off, type_off, byte_offset)
-    let mut members = Vec::new();
-    if member_count > 0 {
-        for member_index in 0..usize::from(member_count) {
-            let mbase = record_base(data, member_offset, member_index, layout.member_stride)?;
-            let mname_off = usize::try_from(read_u32(data, mbase)?).ok()?;
-            let mtype_off = usize::try_from(read_u32(data, mbase + 4)?).ok()?;
-            let moffset = read_u32(data, mbase + 8)?;
-            members.push(MemberDesc {
-                name: Cow::Borrowed(read_cstring_checked(data, mname_off)?),
-                member_type: parse_type_desc(data, mtype_off, layout, path, depth + 1)?,
-                offset: moffset,
-            });
-        }
+    // Member descriptors: name offset, type offset, byte offset.
+    let member_count = usize::from(member_count);
+    let stride = layout.member_stride;
+    records(reader, "members", member_offset, member_count, stride)?;
+    let mut members = Vec::with_capacity(member_count);
+    for member in 0..member_count {
+        let base = member_offset + member * stride;
+        let name_offset = reader.size("member name offset", base)?;
+        let type_offset = reader.size("member type offset", base + 4)?;
+        members.push(MemberDesc {
+            name: Cow::Borrowed(reader.c_str("member name", name_offset)?),
+            member_type: parse_type_desc(reader, type_offset, layout, path)?,
+            offset: reader.u32("member byte offset", base + 8)?,
+        });
     }
 
-    // SM5: name offset comes after the 4 unknowns in the type descriptor body
+    // SM5: the name offset follows the four extra dwords.
     let name = if layout.is_sm5 {
-        let name_offset = usize::try_from(read_u32(data, offset + 32)?).ok()?;
+        let name_offset = reader.size("type name offset", offset + 32)?;
         if name_offset == 0 {
-            Cow::Borrowed("")
+            ""
         } else {
-            Cow::Borrowed(read_cstring_checked(data, name_offset)?)
+            reader.c_str("type name", name_offset)?
         }
     } else {
-        Cow::Borrowed("")
+        ""
     };
 
-    let result = TypeDesc {
+    path.pop();
+    Ok(TypeDesc {
         class,
         var_type,
         rows,
@@ -335,8 +349,12 @@ fn parse_type_desc<'a>(
         elements,
         members,
         sm5_extra,
-        name,
-    };
-    path.pop();
-    Some(result)
+        name: Cow::Borrowed(name),
+    })
+}
+
+/// Split a dword into its low and its high 16 bits.
+fn halves(value: u32) -> [u16; 2] {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    [u16::from_le_bytes([b0, b1]), u16::from_le_bytes([b2, b3])]
 }

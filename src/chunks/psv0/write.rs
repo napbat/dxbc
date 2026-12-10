@@ -1,15 +1,12 @@
-//! PSV0 chunk writer — reconstruct PSV0 binary from parsed fields.
+//! The writer of a `PSV0` payload.
 
 use alloc::vec::Vec;
 
-use super::types::{
-    PSVRuntimeInfo1Union, PSVSignatureElement, PipelineStateValidation, ShaderStageInfo,
-};
-use crate::chunks::{ChunkWriteError, require, sized, wire_u32};
+use super::CHUNK;
+use super::types::{PipelineStateValidation, ShaderStageInfo, SignatureElement, StageInfo1};
+use crate::chunks::{WORD_LEN, require, sized, wire_u32};
 use crate::util::write_u32;
-
-/// The `FourCC` of the chunk, for the errors of the writer.
-const CHUNK: [u8; 4] = *b"PSV0";
+use crate::{ChunkWriteError, ChunkWriter};
 
 /// Pads the record that starts at `start` to `stride` bytes.
 fn pad_record(
@@ -35,21 +32,13 @@ fn pad_record(
     Ok(())
 }
 
-fn write_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn write_u8(out: &mut Vec<u8>, v: u8) {
-    out.push(v);
-}
-
 fn write_stage_info(out: &mut Vec<u8>, info: &ShaderStageInfo) {
     match info {
         ShaderStageInfo::Vertex {
             output_position_present,
             padding,
         } => {
-            write_u8(out, *output_position_present);
+            out.push(*output_position_present);
             out.extend_from_slice(padding);
         }
         ShaderStageInfo::Hull {
@@ -71,7 +60,7 @@ fn write_stage_info(out: &mut Vec<u8>, info: &ShaderStageInfo) {
             union_padding,
         } => {
             write_u32(out, *input_control_point_count);
-            write_u8(out, *output_position_present);
+            out.push(*output_position_present);
             out.extend_from_slice(field_padding);
             write_u32(out, *tessellator_domain);
             out.extend_from_slice(union_padding);
@@ -86,7 +75,7 @@ fn write_stage_info(out: &mut Vec<u8>, info: &ShaderStageInfo) {
             write_u32(out, *input_primitive);
             write_u32(out, *output_topology);
             write_u32(out, *output_stream_mask);
-            write_u8(out, *output_position_present);
+            out.push(*output_position_present);
             out.extend_from_slice(padding);
         }
         ShaderStageInfo::Pixel {
@@ -94,8 +83,8 @@ fn write_stage_info(out: &mut Vec<u8>, info: &ShaderStageInfo) {
             sample_frequency,
             padding,
         } => {
-            write_u8(out, *depth_output);
-            write_u8(out, *sample_frequency);
+            out.push(*depth_output);
+            out.push(*sample_frequency);
             out.extend_from_slice(padding);
         }
         ShaderStageInfo::Mesh {
@@ -129,20 +118,20 @@ fn write_stage_info(out: &mut Vec<u8>, info: &ShaderStageInfo) {
 
 fn write_sig_element(
     out: &mut Vec<u8>,
-    e: &PSVSignatureElement,
+    e: &SignatureElement,
     stride: u32,
 ) -> Result<(), ChunkWriteError> {
     let start = out.len();
     write_u32(out, e.semantic_name);
     write_u32(out, e.semantic_indexes);
-    write_u8(out, e.rows);
-    write_u8(out, e.start_row);
-    write_u8(out, e.cols_and_start);
-    write_u8(out, e.semantic_kind);
-    write_u8(out, e.component_type);
-    write_u8(out, e.interpolation_mode);
-    write_u8(out, e.dynamic_mask_and_stream);
-    write_u8(out, e.reserved);
+    out.push(e.rows);
+    out.push(e.start_row);
+    out.push(e.cols_and_start);
+    out.push(e.semantic_kind);
+    out.push(e.component_type);
+    out.push(e.interpolation_mode);
+    out.push(e.dynamic_mask_and_stream);
+    out.push(e.reserved);
     out.extend_from_slice(&e.extra);
     pad_record(out, "sig_element_size", start, stride)
 }
@@ -214,98 +203,89 @@ fn write_versioned_sections(
     Ok(())
 }
 
-/// Reconstruct a PSV0 chunk payload from parsed fields.
-///
-/// # Errors
-///
-/// Returns [`ChunkWriteError`] when a collection length or an encoded
-/// section size exceeds its 32-bit PSV field, or when a record exceeds the
-/// stride that `info_size`, `sig_element_size` or `resource_bind_info_size`
-/// states.
-pub fn write_psv0(psv: &PipelineStateValidation) -> Result<Vec<u8>, ChunkWriteError> {
-    let mut out = Vec::new();
+impl ChunkWriter for PipelineStateValidation {
+    fn fourcc(&self) -> [u8; 4] {
+        CHUNK
+    }
 
-    // info_size
-    write_u32(&mut out, psv.info_size);
-
-    // RuntimeInfo0: union (16 bytes) + wave lane counts (8 bytes) = 24 bytes
-    write_stage_info(&mut out, &psv.stage_info);
-    write_u32(&mut out, psv.min_wave_lane_count);
-    write_u32(&mut out, psv.max_wave_lane_count);
-
-    // RuntimeInfo1 (12 bytes)
-    if let Some(ref ri1) = psv.runtime_info_1 {
-        write_u8(&mut out, ri1.shader_stage);
-        write_u8(&mut out, ri1.uses_view_id);
-        let raw_union = match ri1.stage_union {
-            PSVRuntimeInfo1Union::MaxVertexCount(value) | PSVRuntimeInfo1Union::Reserved(value) => {
-                value
+    /// Serialize the payload.
+    ///
+    /// Returns a [`ChunkWriteError`] when a collection length or an encoded
+    /// section size exceeds its 32-bit field, or when a record exceeds the
+    /// stride that `info_size`, `sig_element_size` or
+    /// `resource_bind_info_size` states.
+    fn write_payload(&self) -> Result<Vec<u8>, ChunkWriteError> {
+        let mut out = Vec::new();
+        write_u32(&mut out, self.info_size);
+        write_stage_info(&mut out, &self.stage_info);
+        write_u32(&mut out, self.min_wave_lane_count);
+        write_u32(&mut out, self.max_wave_lane_count);
+        if let Some(ri1) = &self.runtime_info_1 {
+            out.push(ri1.shader_stage);
+            out.push(ri1.uses_view_id);
+            let raw_union = match ri1.stage_union {
+                StageInfo1::MaxVertexCount(value) | StageInfo1::Reserved(value) => value,
+                StageInfo1::PatchConstantVectors { vectors, padding } => {
+                    u16::from(vectors) | (u16::from(padding) << 8)
+                }
+                StageInfo1::Mesh {
+                    signature_primitive_vectors,
+                    output_topology,
+                } => u16::from(signature_primitive_vectors) | (u16::from(output_topology) << 8),
+            };
+            out.extend_from_slice(&raw_union.to_le_bytes());
+            out.push(ri1.sig_input_elements);
+            out.push(ri1.sig_output_elements);
+            out.push(ri1.sig_patch_const_or_prim_elements);
+            out.push(ri1.sig_input_vectors);
+            for &v in &ri1.sig_output_vectors {
+                out.push(v);
             }
-            PSVRuntimeInfo1Union::PatchConstantVectors { vectors, padding } => {
-                u16::from(vectors) | (u16::from(padding) << 8)
-            }
-            PSVRuntimeInfo1Union::Mesh {
-                signature_primitive_vectors,
-                output_topology,
-            } => u16::from(signature_primitive_vectors) | (u16::from(output_topology) << 8),
-        };
-        write_u16(&mut out, raw_union);
-        write_u8(&mut out, ri1.sig_input_elements);
-        write_u8(&mut out, ri1.sig_output_elements);
-        write_u8(&mut out, ri1.sig_patch_const_or_prim_elements);
-        write_u8(&mut out, ri1.sig_input_vectors);
-        for &v in &ri1.sig_output_vectors {
-            write_u8(&mut out, v);
         }
-    }
 
-    // RuntimeInfo2 (12 bytes)
-    if let Some(ref ri2) = psv.runtime_info_2 {
-        write_u32(&mut out, ri2.x_thread_count);
-        write_u32(&mut out, ri2.y_thread_count);
-        write_u32(&mut out, ri2.z_thread_count);
-    }
-
-    // v3: entry function name
-    if let Some(efn) = psv.entry_function_name {
-        write_u32(&mut out, efn);
-    }
-
-    // v4: group shared memory bytes
-    if let Some(gsm) = psv.group_shared_memory_byte_count {
-        write_u32(&mut out, gsm);
-    }
-
-    out.extend_from_slice(&psv.runtime_info_extra);
-    pad_record(&mut out, "info_size", 4, psv.info_size)?;
-
-    // Resource count
-    write_u32(&mut out, wire_u32(CHUNK, "resources", psv.resources.len())?);
-    if !psv.resources.is_empty() {
-        write_u32(&mut out, psv.resource_bind_info_size);
-        for r in &psv.resources {
-            let rstart = out.len();
-            write_u32(&mut out, r.res_type);
-            write_u32(&mut out, r.space);
-            write_u32(&mut out, r.lower_bound);
-            write_u32(&mut out, r.upper_bound);
-            if let Some(kind) = r.res_kind {
-                write_u32(&mut out, kind);
-            }
-            if let Some(flags) = r.res_flags {
-                write_u32(&mut out, flags);
-            }
-            out.extend_from_slice(&r.extra);
-            pad_record(
-                &mut out,
-                "resource_bind_info_size",
-                rstart,
-                psv.resource_bind_info_size,
-            )?;
+        if let Some(ri2) = &self.runtime_info_2 {
+            write_u32(&mut out, ri2.x_thread_count);
+            write_u32(&mut out, ri2.y_thread_count);
+            write_u32(&mut out, ri2.z_thread_count);
         }
+        if let Some(name) = self.entry_function_name {
+            write_u32(&mut out, name);
+        }
+        if let Some(size) = self.group_shared_memory_byte_count {
+            write_u32(&mut out, size);
+        }
+        out.extend_from_slice(&self.runtime_info_extra);
+        pad_record(&mut out, "info_size", WORD_LEN, self.info_size)?;
+
+        write_u32(
+            &mut out,
+            wire_u32(CHUNK, "resources", self.resources.len())?,
+        );
+        if !self.resources.is_empty() {
+            write_u32(&mut out, self.resource_bind_info_size);
+            for r in &self.resources {
+                let rstart = out.len();
+                write_u32(&mut out, r.res_type);
+                write_u32(&mut out, r.space);
+                write_u32(&mut out, r.lower_bound);
+                write_u32(&mut out, r.upper_bound);
+                if let Some(kind) = r.res_kind {
+                    write_u32(&mut out, kind);
+                }
+                if let Some(flags) = r.res_flags {
+                    write_u32(&mut out, flags);
+                }
+                out.extend_from_slice(&r.extra);
+                pad_record(
+                    &mut out,
+                    "resource_bind_info_size",
+                    rstart,
+                    self.resource_bind_info_size,
+                )?;
+            }
+        }
+
+        write_versioned_sections(&mut out, self)?;
+        Ok(out)
     }
-
-    write_versioned_sections(&mut out, psv)?;
-
-    Ok(out)
 }

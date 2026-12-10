@@ -1,13 +1,21 @@
-//! SFI0 chunk parser — shader feature info flags.
+//! The `SFI0` chunk: the feature flags of a shader, the device features that
+//! it requires or may use.
 //!
-//! The SFI0 chunk is one little-endian `u64` bitmask describing the shader's
-//! required and optional feature flags.
+//! The layout is `DxilShaderFeatureInfo` of DXC's `DxilContainer.h`: one
+//! `u64` of flags, whose bits are the `ShaderFeatureInfo_*` values of DXC's
+//! `DxilConstants.h` and the `D3D_SHADER_FEATURE_*` values of `d3dcommon.h`.
 
+use alloc::vec::Vec;
 use core::fmt;
 
-use nostdio::{Cursor, ReadLe};
+use crate::chunks::Reader;
+use crate::{ChunkParseError, ChunkWriteError, ChunkWriter};
 
-use super::{ChunkWriteError, ChunkWriter};
+/// The `FourCC` of the chunk.
+const CHUNK: [u8; 4] = *b"SFI0";
+
+/// The length of an `SFI0` payload in bytes: one `u64` of flags.
+const PAYLOAD_LEN: usize = 8;
 
 /// Shader uses double-precision floating point.
 pub const DOUBLES: u64 = 0x0001;
@@ -82,40 +90,39 @@ pub const USES_DERIVATIVES: u64 = 0x0000_0100_0000_0000;
 /// Optional call-graph flag: the shader or function requires a visible group.
 pub const REQUIRES_GROUP: u64 = 0x0000_0200_0000_0000;
 
-/// Parsed SFI0 chunk.
+/// The feature flags of an `SFI0` chunk.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ShaderFeatureInfo {
-    /// Raw flags value (two u32s packed into a u64).
+    /// The flags.
     pub flags: u64,
-}
-
-/// Parse an SFI0 chunk.
-#[must_use]
-pub fn parse_sfi0(data: &[u8]) -> Option<ShaderFeatureInfo> {
-    if data.len() != 8 {
-        return None;
-    }
-    let mut c = Cursor::new(data);
-    let lo = u64::from(c.read_u32_le().ok()?);
-    let hi = u64::from(c.read_u32_le().ok()?);
-    Some(ShaderFeatureInfo {
-        flags: lo | (hi << 32),
-    })
 }
 
 impl ChunkWriter for ShaderFeatureInfo {
     fn fourcc(&self) -> [u8; 4] {
-        *b"SFI0"
+        CHUNK
     }
 
-    fn write_payload(&self) -> Result<alloc::vec::Vec<u8>, ChunkWriteError> {
-        let mut buf = alloc::vec::Vec::with_capacity(8);
-        buf.extend_from_slice(&self.flags.to_le_bytes());
-        Ok(buf)
+    fn write_payload(&self) -> Result<Vec<u8>, ChunkWriteError> {
+        Ok(self.flags.to_le_bytes().to_vec())
     }
 }
 
 impl ShaderFeatureInfo {
+    /// Parse an `SFI0` payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChunkParseError::Invalid`] when the payload is not 8 bytes.
+    pub fn parse(data: &[u8]) -> Result<Self, ChunkParseError> {
+        let reader = Reader::new(CHUNK, data);
+        if reader.len() != PAYLOAD_LEN {
+            return Err(reader.invalid("payload", "the payload is not 8 bytes"));
+        }
+        Ok(Self {
+            flags: reader.u64("flags", 0)?,
+        })
+    }
+
     /// Returns true if the given flag bit is set.
     #[must_use]
     pub fn has(&self, flag: u64) -> bool {
@@ -183,5 +190,37 @@ impl fmt::Display for ShaderFeatureInfo {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_round_trips_flags() {
+        let bytes = (DOUBLES | EXTENDED_COMMAND_INFO).to_le_bytes();
+        let info = ShaderFeatureInfo::parse(&bytes).expect("valid SFI0");
+        assert!(info.has(DOUBLES) && info.has(EXTENDED_COMMAND_INFO));
+        assert_eq!(info.write_payload().expect("the chunk writes"), bytes);
+    }
+
+    #[test]
+    fn a_malformed_payload_gives_its_error() {
+        for (name, data) in [
+            ("empty", &[][..]),
+            ("short", &[0; 4][..]),
+            ("long", &[0; 12][..]),
+        ] {
+            assert_eq!(
+                ShaderFeatureInfo::parse(data).map(|_| ()),
+                Err(ChunkParseError::Invalid {
+                    chunk: CHUNK,
+                    field: "payload",
+                    rule: "the payload is not 8 bytes",
+                }),
+                "row {name}"
+            );
+        }
     }
 }

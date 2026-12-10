@@ -1,23 +1,24 @@
-//! High-level Direct3D shader container access and formatting.
+//! Typed access to the chunks of one container, and its metadata as text.
 
 use alloc::vec::Vec;
 use core::cell::OnceCell;
 use core::fmt;
 
 use crate::bytecode::ShaderBytecode;
-use crate::chunks::ChunkData;
-use crate::container::DxbcContainer;
+use crate::chunk::{ChunkData, ChunkParseError};
+use crate::chunks::{dxil, hash, ildn, rdef, rts0, sfi0, signature, stat};
+use crate::container::{Container, SHADER_FOURCC};
+use crate::error::ContainerError;
+use crate::util::Fourcc;
 
-/// A parsed DXBC shader container with typed chunk access and formatting.
+/// One container with typed access to its chunks, and its metadata as text.
 ///
-/// Created by [`parse`] or [`Shader::from_container`]. Chunks are parsed
-/// lazily on first access through the typed accessor methods, so
-/// constructing a `Shader` is cheap.
+/// [`Shader::parse`] and [`Shader::new`] create it. A chunk is parsed on the
+/// first access and kept, so a `Shader` is cheap to create.
 pub struct Shader<'a> {
-    /// The underlying DXBC container (chunk table + raw data).
-    container: DxbcContainer<'a>,
-    /// Lazily parsed chunks, one cell per container chunk index.
-    parsed: Vec<OnceCell<ChunkData<'a>>>,
+    container: Container<'a>,
+    /// The parsed chunks, one cell for each chunk of the container.
+    parsed: Vec<OnceCell<Result<ChunkData<'a>, ChunkParseError>>>,
 }
 
 impl fmt::Debug for Shader<'_> {
@@ -25,167 +26,187 @@ impl fmt::Debug for Shader<'_> {
         f.debug_struct("Shader")
             .field("container", &self.container)
             .field(
-                "parsed_count",
-                &self.parsed.iter().filter(|c| c.get().is_some()).count(),
+                "parsed",
+                &self
+                    .parsed
+                    .iter()
+                    .filter(|cell| cell.get().is_some())
+                    .count(),
             )
-            .field("total_chunks", &self.container.chunks.len())
             .finish()
     }
 }
 
+/// Return the typed data `$variant` of the first chunk with one of the codes
+/// `$codes`.
+macro_rules! typed {
+    ($shader:expr, [$($code:literal),+], $variant:ident) => {
+        match $shader.find(&[$(*$code),+])? {
+            Some(ChunkData::$variant(data)) => Ok(Some(data)),
+            _ => Ok(None),
+        }
+    };
+}
+
 impl<'a> Shader<'a> {
-    /// Wrap a [`DxbcContainer`]. No chunks are parsed until accessed.
+    /// Parse the container at the start of `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ContainerError`] of [`Container::parse`].
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, ContainerError> {
+        Container::parse(bytes).map(Self::new)
+    }
+
+    /// Wrap the container `container`. No chunk is parsed yet.
     #[must_use]
-    pub fn from_container(container: DxbcContainer<'a>) -> Self {
-        let parsed = (0..container.chunks.len())
-            .map(|_| OnceCell::new())
-            .collect();
+    pub fn new(container: Container<'a>) -> Self {
+        let parsed = container.chunks.iter().map(|_| OnceCell::new()).collect();
         Self { container, parsed }
     }
 
-    /// Parse and return the chunk at `index`, caching the result.
-    fn chunk_at(&self, index: usize) -> &ChunkData<'a> {
-        self.parsed[index].get_or_init(|| self.container.chunks[index].parse())
-    }
-
-    /// Find the first chunk whose fourcc matches, parsing it on demand.
-    fn find_by_fourcc(&self, fourccs: &[&[u8; 4]]) -> Option<&ChunkData<'a>> {
-        for (i, raw) in self.container.chunks.iter().enumerate() {
-            if fourccs.iter().any(|f| raw.fourcc == **f) {
-                return Some(self.chunk_at(i));
-            }
-        }
-        None
-    }
-
-    /// Byte offset of this container in the source file.
+    /// Return the container.
     #[must_use]
-    pub fn offset(&self) -> usize {
-        self.container.offset_in_file
-    }
-
-    /// Total size of the DXBC container in bytes.
-    #[must_use]
-    pub fn size(&self) -> u32 {
-        self.container.total_size
-    }
-
-    /// The Shader Model 4 or 5 bytecode of the `SHEX` or `SHDR` chunk, when
-    /// its version token names a profile.
-    #[must_use]
-    pub fn code(&self) -> Option<ShaderBytecode<'a>> {
-        match self.find_by_fourcc(&[b"SHEX", b"SHDR"])? {
-            ChunkData::Shader(code) => Some(*code),
-            _ => None,
-        }
-    }
-
-    /// Resource definitions (constant buffers, bindings, creator string).
-    #[must_use]
-    pub fn resource_def(&self) -> Option<&crate::chunks::rdef::ResourceDef<'a>> {
-        match self.find_by_fourcc(&[b"RDEF"])? {
-            ChunkData::Rdef(rd) => Some(rd),
-            _ => None,
-        }
-    }
-
-    /// Input signature elements.
-    #[must_use]
-    pub fn input_signature(&self) -> Option<&crate::chunks::signature::Signature<'a>> {
-        match self.find_by_fourcc(&[b"ISGN", b"ISG1"])? {
-            ChunkData::InputSignature(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    /// Output signature elements.
-    #[must_use]
-    pub fn output_signature(&self) -> Option<&crate::chunks::signature::Signature<'a>> {
-        match self.find_by_fourcc(&[b"OSGN", b"OSG1", b"OSG5"])? {
-            ChunkData::OutputSignature(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    /// Patch constant signature elements (hull/domain shaders).
-    #[must_use]
-    pub fn patch_constant_signature(&self) -> Option<&crate::chunks::signature::Signature<'a>> {
-        match self.find_by_fourcc(&[b"PCSG", b"PSG1"])? {
-            ChunkData::PatchConstantSignature(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    /// Shader statistics (instruction counts, register usage, etc.).
-    #[must_use]
-    pub fn stats(&self) -> Option<&crate::chunks::stat::ShaderStats> {
-        match self.find_by_fourcc(&[b"STAT"])? {
-            ChunkData::Stats(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    /// DXIL shader hash (HASH chunk).
-    #[must_use]
-    pub fn hash(&self) -> Option<&crate::chunks::hash::ShaderHash> {
-        match self.find_by_fourcc(&[b"HASH"])? {
-            ChunkData::Hash(h) => Some(h),
-            _ => None,
-        }
-    }
-
-    /// D3D12 root signature (RTS0 chunk).
-    #[must_use]
-    pub fn root_signature(&self) -> Option<&crate::chunks::rts0::RootSignature> {
-        match self.find_by_fourcc(&[b"RTS0"])? {
-            ChunkData::RootSignature(rs) => Some(rs),
-            _ => None,
-        }
-    }
-
-    /// Shader feature info flags (SFI0 chunk).
-    #[must_use]
-    pub fn feature_info(&self) -> Option<&crate::chunks::sfi0::ShaderFeatureInfo> {
-        match self.find_by_fourcc(&[b"SFI0"])? {
-            ChunkData::FeatureInfo(fi) => Some(fi),
-            _ => None,
-        }
-    }
-
-    /// Debug name (ILDN chunk).
-    #[must_use]
-    pub fn debug_name(&self) -> Option<&crate::chunks::ildn::DebugName<'_>> {
-        match self.find_by_fourcc(&[b"ILDN"])? {
-            ChunkData::DebugName(dn) => Some(dn),
-            _ => None,
-        }
-    }
-
-    /// DXIL bytecode (SM6.0+, DXIL chunk).
-    #[must_use]
-    pub fn dxil(&self) -> Option<&crate::chunks::dxil::DxilData<'_>> {
-        match self.find_by_fourcc(&[b"DXIL"])? {
-            ChunkData::Dxil(d) => Some(d),
-            _ => None,
-        }
-    }
-
-    /// Access to the underlying [`DxbcContainer`] for advanced use.
-    #[must_use]
-    pub fn container(&self) -> &DxbcContainer<'a> {
+    pub const fn container(&self) -> &Container<'a> {
         &self.container
     }
 
-    /// Iterate over all parsed chunks, parsing any that haven't been yet.
-    pub fn chunks(&self) -> impl Iterator<Item = &ChunkData<'a>> {
-        (0..self.container.chunks.len()).map(move |i| self.chunk_at(i))
+    /// Return the parse of the chunk at `index`, parsed on the first call.
+    fn chunk_at(&self, index: usize) -> Result<&ChunkData<'a>, ChunkParseError> {
+        self.parsed[index]
+            .get_or_init(|| self.container.chunks[index].parse())
+            .as_ref()
+            .map_err(|error| *error)
     }
 
-    /// Formats the metadata of the container as commented disassembly text.
+    /// Return the parse of the first chunk with one of the codes `codes`.
+    fn find(&self, codes: &[[u8; 4]]) -> Result<Option<&ChunkData<'a>>, ChunkParseError> {
+        self.container
+            .chunks
+            .iter()
+            .position(|chunk| codes.contains(&chunk.fourcc))
+            .map(|index| self.chunk_at(index))
+            .transpose()
+    }
+
+    /// Return each chunk, parsed, in container order.
+    pub fn chunks(&self) -> impl Iterator<Item = Result<&ChunkData<'a>, ChunkParseError>> {
+        (0..self.parsed.len()).map(|index| self.chunk_at(index))
+    }
+
+    /// Return the Shader Model 4 or 5 bytecode of the `SHEX` or `SHDR`
+    /// chunk, or `None` when the container holds neither.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ChunkParseError`] of the chunk.
+    pub fn code(&self) -> Result<Option<ShaderBytecode<'a>>, ChunkParseError> {
+        match self.find(&SHADER_FOURCC)? {
+            Some(ChunkData::Shader(code)) => Ok(Some(*code)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Return the resource definitions of the `RDEF` chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ChunkParseError`] of the chunk.
+    pub fn resource_def(&self) -> Result<Option<&rdef::ResourceDef<'a>>, ChunkParseError> {
+        typed!(self, [b"RDEF"], ResourceDef)
+    }
+
+    /// Return the input signature of the `ISGN` or `ISG1` chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ChunkParseError`] of the chunk.
+    pub fn input_signature(&self) -> Result<Option<&signature::Signature<'a>>, ChunkParseError> {
+        typed!(self, [b"ISGN", b"ISG1"], InputSignature)
+    }
+
+    /// Return the output signature of the `OSGN`, `OSG1` or `OSG5` chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ChunkParseError`] of the chunk.
+    pub fn output_signature(&self) -> Result<Option<&signature::Signature<'a>>, ChunkParseError> {
+        typed!(self, [b"OSGN", b"OSG1", b"OSG5"], OutputSignature)
+    }
+
+    /// Return the patch constant signature of the `PCSG` or `PSG1` chunk of
+    /// a hull or domain shader.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ChunkParseError`] of the chunk.
+    pub fn patch_constant_signature(
+        &self,
+    ) -> Result<Option<&signature::Signature<'a>>, ChunkParseError> {
+        typed!(self, [b"PCSG", b"PSG1"], PatchConstantSignature)
+    }
+
+    /// Return the statistics of the `STAT` chunk of a Shader Model 4 or 5
+    /// program.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ChunkParseError`] of the chunk.
+    pub fn stats(&self) -> Result<Option<&stat::ShaderStats>, ChunkParseError> {
+        typed!(self, [b"STAT"], Stats)
+    }
+
+    /// Return the hash of the `HASH` chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ChunkParseError`] of the chunk.
+    pub fn hash(&self) -> Result<Option<&hash::ShaderDigest>, ChunkParseError> {
+        typed!(self, [b"HASH"], Hash)
+    }
+
+    /// Return the root signature of the `RTS0` chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ChunkParseError`] of the chunk.
+    pub fn root_signature(&self) -> Result<Option<&rts0::RootSignature>, ChunkParseError> {
+        typed!(self, [b"RTS0"], RootSignature)
+    }
+
+    /// Return the feature flags of the `SFI0` chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ChunkParseError`] of the chunk.
+    pub fn feature_info(&self) -> Result<Option<&sfi0::ShaderFeatureInfo>, ChunkParseError> {
+        typed!(self, [b"SFI0"], FeatureInfo)
+    }
+
+    /// Return the debug name of the `ILDN` chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ChunkParseError`] of the chunk.
+    pub fn debug_name(&self) -> Result<Option<&ildn::DebugName<'a>>, ChunkParseError> {
+        typed!(self, [b"ILDN"], DebugName)
+    }
+
+    /// Return the Shader Model 6 program of the `DXIL` chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ChunkParseError`] of the chunk.
+    pub fn dxil(&self) -> Result<Option<&dxil::Program<'a>>, ChunkParseError> {
+        typed!(self, [b"DXIL"], Dxil)
+    }
+
+    /// Format the metadata of the container as commented disassembly text.
     ///
     /// `code` writes the shader bytecode at its place between the metadata
-    /// blocks, for example as an instruction listing. [`Shader`]'s
-    /// [`Display`](fmt::Display) writes the metadata only.
+    /// blocks, for example as an instruction listing. The
+    /// [`Display`](fmt::Display) of [`Shader`] writes the metadata only. A
+    /// chunk that does not parse writes its error as a comment.
     pub fn describe<F>(&self, code: F) -> Description<'_, 'a, F>
     where
         F: Fn(&ShaderBytecode<'a>, &mut fmt::Formatter<'_>) -> fmt::Result,
@@ -194,25 +215,10 @@ impl<'a> Shader<'a> {
     }
 }
 
-/// Parse all DXBC shaders found in a raw byte buffer.
-///
-/// Scans for DXBC container headers and parses each one into a
-/// [`Shader`]. Returns an empty `Vec` if no containers are found.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let data = std::fs::read("shader.bin").unwrap();
-/// for shader in dxbc::parse(&data) {
-///     print!("{shader}");
-/// }
-/// ```
-#[must_use]
-pub fn parse(data: &[u8]) -> Vec<Shader<'_>> {
-    crate::scan_dxbc(data)
-        .into_iter()
-        .map(Shader::from_container)
-        .collect()
+impl<'a> From<Container<'a>> for Shader<'a> {
+    fn from(container: Container<'a>) -> Self {
+        Self::new(container)
+    }
 }
 
 /// The metadata text of one container, with the shader bytecode written by
@@ -242,149 +248,52 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let shader = self.shader;
-        if let Some(rs) = shader.root_signature() {
-            write!(f, "{rs}")?;
-        }
+        write_part(f, shader.root_signature(), |f, rs| write!(f, "{rs}"))?;
+        write_part(f, shader.resource_def(), |f, def| write!(f, "{def}"))?;
+        write_part(f, shader.input_signature(), |f, sig| write!(f, "{sig}"))?;
+        write_part(f, shader.output_signature(), |f, sig| write!(f, "{sig}"))?;
+        write_part(f, shader.patch_constant_signature(), |f, sig| {
+            write!(f, "{sig}")
+        })?;
+        write_part(f, shader.debug_name(), |f, name| write!(f, "{name}"))?;
+        write_part(f, shader.feature_info(), |f, info| writeln!(f, "{info}//"))?;
+        write_part(f, shader.hash(), |f, hash| writeln!(f, "{hash}//"))?;
+        write_part(f, shader.code(), |f, code| (self.code)(&code, f))?;
+        write_part(f, shader.stats(), |f, stats| write!(f, "{stats}"))?;
+        write_part(f, shader.dxil(), |f, program| write!(f, "{program}"))?;
 
-        if let Some(rd) = shader.resource_def() {
-            fmt_resource_def(f, rd)?;
-        }
-
-        if let Some(sig) = shader.input_signature() {
-            fmt_signature(f, "Input Signature", &sig.elements)?;
-        }
-        if let Some(sig) = shader.output_signature() {
-            fmt_signature(f, "Output Signature", &sig.elements)?;
-        }
-        if let Some(sig) = shader.patch_constant_signature() {
-            fmt_signature(f, "Patch Constant Signature", &sig.elements)?;
-        }
-
-        if let Some(dn) = shader.debug_name() {
-            write!(f, "{dn}")?;
-        }
-        if let Some(fi) = shader.feature_info() {
-            write!(f, "{fi}")?;
-            writeln!(f, "//")?;
-        }
-        if let Some(h) = shader.hash() {
-            write!(f, "{h}")?;
-            writeln!(f, "//")?;
-        }
-        if let Some(code) = shader.code() {
-            (self.code)(&code, f)?;
-        }
-        if let Some(stats) = shader.stats() {
-            write!(f, "{stats}")?;
-        }
-        if let Some(d) = shader.dxil() {
-            write!(f, "{d}")?;
-        }
-
-        // Remaining chunks: validation/runtime/source/debug/private/library metadata.
+        // The other chunks: validation, runtime, source, debug and opaque
+        // data.
         for chunk in shader.chunks() {
             match chunk {
-                ChunkData::PipelineStateValidation(p) => write!(f, "{p}")?,
-                ChunkData::RuntimeData(r) => write!(f, "{r}")?,
-                ChunkData::DebugData(dd) => write!(f, "{dd}")?,
-                ChunkData::SourceInfo(si) => write!(f, "{si}")?,
-                ChunkData::ShaderPdbInfo(pi) => write!(f, "{pi}")?,
-                ChunkData::PrivateData(pd) => write!(f, "{pd}")?,
-                ChunkData::LibraryHeader(lh) => write!(f, "{lh}")?,
-                ChunkData::LibraryFunction(lf) => write!(f, "{lf}")?,
-                ChunkData::LibraryFunctionSignatures(ls) => write!(f, "{ls}")?,
-                ChunkData::DxilReflection(d) => write!(f, "{d}")?,
-                ChunkData::CompilerVersion(v) => write!(f, "{v}")?,
+                Ok(ChunkData::PipelineStateValidation(chunk)) => write!(f, "{chunk}")?,
+                Ok(ChunkData::RuntimeData(chunk)) => write!(f, "{chunk}")?,
+                Ok(ChunkData::SourceInfo(chunk)) => write!(f, "{chunk}")?,
+                Ok(ChunkData::ShaderPdbInfo(chunk)) => write!(f, "{chunk}")?,
+                Ok(ChunkData::DxilReflection(chunk) | ChunkData::DebugProgram(chunk)) => {
+                    write!(f, "{chunk}")?;
+                }
+                Ok(ChunkData::CompilerVersion(chunk)) => write!(f, "{chunk}")?,
+                Ok(ChunkData::Opaque { fourcc, data }) => {
+                    writeln!(f, "// {}: {} bytes", Fourcc(*fourcc), data.len())?;
+                }
                 _ => {}
             }
         }
-
         Ok(())
     }
 }
 
-/// Format resource definitions as commented disassembly text.
-pub(crate) fn fmt_resource_def(
+/// Write the chunk `part` with `write`, its error as a comment, or nothing
+/// when the container does not hold it.
+fn write_part<T>(
     f: &mut fmt::Formatter<'_>,
-    rd: &crate::chunks::rdef::ResourceDef<'_>,
+    part: Result<Option<T>, ChunkParseError>,
+    write: impl FnOnce(&mut fmt::Formatter<'_>, T) -> fmt::Result,
 ) -> fmt::Result {
-    if !rd.creator.is_empty() {
-        writeln!(f, "// Compiled with: {}", rd.creator)?;
+    match part {
+        Ok(Some(value)) => write(f, value),
+        Ok(None) => Ok(()),
+        Err(error) => writeln!(f, "// {error}\n//"),
     }
-    if !rd.bindings.is_empty() {
-        let nw = rd
-            .bindings
-            .iter()
-            .map(|b| b.name.len())
-            .max()
-            .unwrap_or(4)
-            .max(4);
-        writeln!(f, "//")?;
-        writeln!(f, "// Resource Bindings:")?;
-        writeln!(
-            f,
-            "// {:<nw$} {:<12} {:<8} {:<4} {:<5} Flags",
-            "Name", "Type", "Dim", "Slot", "Count"
-        )?;
-        writeln!(
-            f,
-            "// {:-<nw$} {:-<12} {:-<8} {:-<4} {:-<5} -----",
-            "", "", "", "", ""
-        )?;
-        for b in &rd.bindings {
-            write!(f, "// {:<nw$} ", b.name)?;
-            b.fmt_columns(f)?;
-            writeln!(f)?;
-        }
-    }
-    for cb in &rd.constant_buffers {
-        let nw = cb
-            .variables
-            .iter()
-            .map(|v| v.name.len())
-            .max()
-            .unwrap_or(4)
-            .max(4);
-        writeln!(f, "//")?;
-        writeln!(f, "// cbuffer {} ({} bytes)", cb.name, cb.size)?;
-        writeln!(f, "//   {:<nw$} {:<6}  Size", "Name", "Offset")?;
-        writeln!(f, "//   {:-<nw$} {:-<6}  ----", "", "")?;
-        for v in &cb.variables {
-            writeln!(f, "//   {:<nw$} {:<6}  {}", v.name, v.offset, v.size)?;
-        }
-    }
-    writeln!(f, "//")?;
-    Ok(())
-}
-
-/// Format a signature block as commented disassembly text.
-pub(crate) fn fmt_signature(
-    f: &mut fmt::Formatter<'_>,
-    header: &str,
-    elements: &[crate::chunks::signature::SignatureElement<'_>],
-) -> fmt::Result {
-    if elements.is_empty() {
-        return Ok(());
-    }
-    let nw = elements
-        .iter()
-        .map(crate::chunks::signature::SignatureElement::name_with_index_len)
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    writeln!(f, "// {header}:")?;
-    for e in elements {
-        write!(f, "//   ")?;
-        // Pad the name+index to nw columns, then columns.
-        let name_len = e.name_with_index_len();
-        e.fmt_name_with_index(f)?;
-        for _ in name_len..nw {
-            f.write_str(" ")?;
-        }
-        write!(f, " ")?;
-        e.fmt_columns(f)?;
-        writeln!(f)?;
-    }
-    writeln!(f, "//")?;
-    Ok(())
 }

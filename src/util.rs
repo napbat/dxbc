@@ -3,17 +3,23 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 /// Return the `W` bytes at offset `O` of the fixed-size structure `raw`.
 ///
 /// A compile-time assertion proves that the field is in `raw`, so the
 /// fallback never runs.
-fn field<const N: usize, const O: usize, const W: usize>(raw: &[u8; N]) -> [u8; W] {
+pub(crate) fn field<const N: usize, const O: usize, const W: usize>(raw: &[u8; N]) -> [u8; W] {
     const { assert!(O + W <= N) }
     raw.get(O..)
         .and_then(<[u8]>::first_chunk::<W>)
         .copied()
         .unwrap_or([0; W])
+}
+
+/// Return the little-endian `u16` at offset `O` of the fixed-size structure `raw`.
+pub(crate) fn le_u16<const N: usize, const O: usize>(raw: &[u8; N]) -> u16 {
+    u16::from_le_bytes(field::<N, O, 2>(raw))
 }
 
 /// Return the little-endian `u32` at offset `O` of the fixed-size structure `raw`.
@@ -31,25 +37,34 @@ pub(crate) fn tag<const N: usize, const O: usize>(raw: &[u8; N]) -> [u8; 4] {
     field::<N, O, 4>(raw)
 }
 
-/// Read a little-endian `u16` at `offset`, returning `None` on overflow or
-/// truncation.
-pub(crate) fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
-    let end = offset.checked_add(2)?;
-    Some(u16::from_le_bytes(data.get(offset..end)?.try_into().ok()?))
+/// A four-character code as text: each byte that is not printable ASCII
+/// is escaped.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Fourcc(pub(crate) [u8; 4]);
+
+impl fmt::Display for Fourcc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0
+            .iter()
+            .try_for_each(|byte| write!(f, "{}", char::from(*byte).escape_default()))
+    }
 }
 
-/// Read a little-endian `u32` at `offset`, returning `None` on overflow or
-/// truncation.
-pub(crate) fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
-    let end = offset.checked_add(4)?;
-    Some(u32::from_le_bytes(data.get(offset..end)?.try_into().ok()?))
+/// Return the first four bytes of `bytes`, padded with zeros when the input
+/// is shorter, as the magic number that an error names.
+pub(crate) fn leading_magic(bytes: &[u8]) -> [u8; 4] {
+    let mut found = [0; 4];
+    found
+        .iter_mut()
+        .zip(bytes)
+        .for_each(|(slot, byte)| *slot = *byte);
+    found
 }
 
-/// Read a required null-terminated UTF-8 string at `offset`.
-pub(crate) fn read_cstring_checked(data: &[u8], offset: usize) -> Option<&str> {
-    let tail = data.get(offset..)?;
-    let end = tail.iter().position(|&byte| byte == 0)?;
-    core::str::from_utf8(&tail[..end]).ok()
+/// Widen a 32-bit size, count or offset of the input to `usize`. A value
+/// above `usize::MAX` saturates, so the bounds check that follows refuses it.
+pub(crate) fn widen(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 /// Append a little-endian `u32` to a byte buffer.
@@ -62,15 +77,6 @@ pub(crate) fn write_u32(output: &mut Vec<u8>, value: u32) {
 ///
 /// Strings are stored in insertion order. Duplicate strings reuse the
 /// offset of the first occurrence.
-///
-/// # Usage
-/// ```ignore
-/// let mut st = StringTableWriter::new(base_offset);
-/// let off_a = st.add("POSITION");
-/// let off_b = st.add("TEXCOORD");
-/// let off_a2 = st.add("POSITION"); // returns same offset as off_a
-/// let blob = st.finish();
-/// ```
 pub(crate) struct StringTableWriter {
     /// Absolute byte offset where the string table will be placed
     /// in the final chunk payload.
@@ -149,28 +155,5 @@ mod tests {
         let empty = StringTableWriter::new(0);
         assert_eq!(empty.len(), 0);
         assert_eq!(empty.finish().len(), 0);
-    }
-
-    #[test]
-    fn fixed_width_reads_reject_truncation_and_offset_overflow() {
-        let data = [0x34, 0x12, 0x78, 0x56];
-        assert_eq!(read_u16(&data, 0), Some(0x1234));
-        assert_eq!(read_u32(&data, 0), Some(0x5678_1234));
-        assert_eq!(read_u32(&data, 1), None);
-        assert_eq!(read_u32(&data, usize::MAX), None);
-    }
-
-    #[test]
-    fn checked_cstring_requires_a_valid_terminator() {
-        assert_eq!(read_cstring_checked(b"name\0tail", 0), Some("name"));
-        assert_eq!(read_cstring_checked(b"unterminated", 0), None);
-        assert_eq!(read_cstring_checked(&[0xff, 0], 0), None);
-    }
-
-    #[test]
-    fn integers_are_written_little_endian() {
-        let mut output = Vec::new();
-        write_u32(&mut output, 0x1234_5678);
-        assert_eq!(output, [0x78, 0x56, 0x34, 0x12]);
     }
 }

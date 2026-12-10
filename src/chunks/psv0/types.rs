@@ -1,11 +1,11 @@
-//! PSV0 sub-types — enums, runtime info, resource bindings, signature elements.
+//! The types of the pipeline state validation data of a `PSV0` chunk.
 
 use alloc::vec::Vec;
 
-/// Shader kind as encoded in PSVRuntimeInfo1.ShaderStage.
+/// Shader kind as encoded in `PSVRuntimeInfo1.ShaderStage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum PSVShaderKind {
+pub enum ShaderKind {
     /// Pixel shader.
     Pixel = 0,
     /// Vertex shader.
@@ -42,8 +42,8 @@ pub enum PSVShaderKind {
     Invalid = 16,
 }
 
-impl PSVShaderKind {
-    /// Converts a raw `u8` shader stage value to the corresponding variant.
+impl ShaderKind {
+    /// Return the kind of a raw `u8` shader stage value, or [`Self::Invalid`].
     #[must_use]
     pub fn from_u8(v: u8) -> Self {
         match v {
@@ -67,7 +67,7 @@ impl PSVShaderKind {
         }
     }
 
-    /// Returns the short display name (e.g. `"PS"`, `"VS"`, `"CS"`).
+    /// Return the short display name (e.g. `"PS"`, `"VS"`, `"CS"`).
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -182,7 +182,7 @@ pub enum ShaderStageInfo {
 
 /// PSV resource binding (v0: 16 bytes, v2+: 24 bytes).
 #[derive(Debug, Clone)]
-pub struct PSVResourceBindInfo {
+pub struct ResourceBinding {
     /// Resource type (`PSVResourceType`, not `D3D_SHADER_INPUT_TYPE`).
     pub res_type: u32,
     /// Register space.
@@ -201,7 +201,7 @@ pub struct PSVResourceBindInfo {
 
 /// PSV signature element (16 bytes, `PSVSignatureElement0`).
 #[derive(Debug, Clone)]
-pub struct PSVSignatureElement {
+pub struct SignatureElement {
     /// Offset into the string table for the semantic name.
     pub semantic_name: u32,
     /// Offset into the semantic index table.
@@ -228,13 +228,13 @@ pub struct PSVSignatureElement {
 
 /// v1+ fields from `PSVRuntimeInfo1`.
 #[derive(Debug, Clone, Default)]
-pub struct PSVRuntimeInfo1 {
-    /// Shader stage (`PSVShaderKind` as `u8`).
+pub struct RuntimeInfo1 {
+    /// Shader stage ([`ShaderKind`] as `u8`).
     pub shader_stage: u8,
     /// Non-zero if the shader uses `SV_ViewID`.
     pub uses_view_id: u8,
     /// Versioned union: GS max vertices, HS/DS patch vectors, or MS metadata.
-    pub stage_union: PSVRuntimeInfo1Union,
+    pub stage_union: StageInfo1,
     /// Number of input signature elements.
     pub sig_input_elements: u8,
     /// Number of output signature elements.
@@ -249,7 +249,7 @@ pub struct PSVRuntimeInfo1 {
 
 /// The 16-bit union stored in `PSVRuntimeInfo1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PSVRuntimeInfo1Union {
+pub enum StageInfo1 {
     /// Geometry-shader maximum vertex count.
     MaxVertexCount(u16),
     /// Hull/domain patch-constant vector count and its union padding byte.
@@ -270,19 +270,20 @@ pub enum PSVRuntimeInfo1Union {
     Reserved(u16),
 }
 
-impl Default for PSVRuntimeInfo1Union {
+impl Default for StageInfo1 {
     fn default() -> Self {
         Self::Reserved(0)
     }
 }
 
-impl PSVRuntimeInfo1 {
-    /// Patch-constant or primitive vector count used by dependency tables.
+impl RuntimeInfo1 {
+    /// Return the patch-constant or primitive vector count, which sizes the
+    /// dependency tables.
     #[must_use]
     pub const fn patch_constant_or_primitive_vectors(&self) -> u8 {
         match self.stage_union {
-            PSVRuntimeInfo1Union::PatchConstantVectors { vectors, .. } => vectors,
-            PSVRuntimeInfo1Union::Mesh {
+            StageInfo1::PatchConstantVectors { vectors, .. } => vectors,
+            StageInfo1::Mesh {
                 signature_primitive_vectors,
                 ..
             } => signature_primitive_vectors,
@@ -293,7 +294,7 @@ impl PSVRuntimeInfo1 {
 
 /// v2+ fields from `PSVRuntimeInfo2`.
 #[derive(Debug, Clone, Default)]
-pub struct PSVRuntimeInfo2 {
+pub struct RuntimeInfo2 {
     /// Compute/mesh/amplification thread group X dimension.
     pub x_thread_count: u32,
     /// Compute/mesh/amplification thread group Y dimension.
@@ -302,7 +303,7 @@ pub struct PSVRuntimeInfo2 {
     pub z_thread_count: u32,
 }
 
-/// Fully parsed PSV0 chunk.
+/// The pipeline state validation data of a `PSV0` chunk.
 #[derive(Debug, Clone)]
 pub struct PipelineStateValidation {
     /// Size of the runtime info struct (determines PSV version).
@@ -314,9 +315,9 @@ pub struct PipelineStateValidation {
     /// Maximum expected wave lane count.
     pub max_wave_lane_count: u32,
     /// v1+ runtime info fields.
-    pub runtime_info_1: Option<PSVRuntimeInfo1>,
+    pub runtime_info_1: Option<RuntimeInfo1>,
     /// v2+ runtime info fields.
-    pub runtime_info_2: Option<PSVRuntimeInfo2>,
+    pub runtime_info_2: Option<RuntimeInfo2>,
     /// v3: entry function name offset into string table.
     pub entry_function_name: Option<u32>,
     /// v4: group shared memory bytes.
@@ -326,7 +327,7 @@ pub struct PipelineStateValidation {
     /// Size of resource bind info structs (0 if no resources).
     pub resource_bind_info_size: u32,
     /// Resource bindings.
-    pub resources: Vec<PSVResourceBindInfo>,
+    pub resources: Vec<ResourceBinding>,
     /// String table bytes (v1+, dword-aligned).
     pub string_table: Vec<u8>,
     /// Semantic index table entries (v1+).
@@ -334,11 +335,11 @@ pub struct PipelineStateValidation {
     /// Signature element struct size (v1+, 0 if no elements).
     pub sig_element_size: u32,
     /// Input signature elements.
-    pub sig_input_elements: Vec<PSVSignatureElement>,
+    pub sig_input_elements: Vec<SignatureElement>,
     /// Output signature elements.
-    pub sig_output_elements: Vec<PSVSignatureElement>,
+    pub sig_output_elements: Vec<SignatureElement>,
     /// Patch constant or primitive signature elements.
-    pub sig_patch_const_or_prim_elements: Vec<PSVSignatureElement>,
+    pub sig_patch_const_or_prim_elements: Vec<SignatureElement>,
     /// `ViewID` output masks per stream (up to 4, each a `Vec<u32>`).
     pub view_id_output_masks: Vec<Vec<u32>>,
     /// `ViewID` patch constant / primitive output mask (HS/MS only).

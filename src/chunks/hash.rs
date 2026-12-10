@@ -1,49 +1,63 @@
-//! HASH chunk parser — DXIL shader content hash.
+//! The `HASH` chunk: the digest of a Shader Model 6 program.
+//!
+//! The layout is `DxilShaderHash` of DXC's `DxilContainer.h`: the `u32`
+//! flags (`DxilShaderHashFlags`) and the 16-byte digest.
 
+use alloc::vec::Vec;
 use core::fmt;
 
-use super::{ChunkWriteError, ChunkWriter};
+use crate::chunks::Reader;
+use crate::util::write_u32;
+use crate::{ChunkParseError, ChunkWriteError, ChunkWriter};
 
-/// The published `DxilShaderHash` payload stored in a HASH chunk.
+/// The `FourCC` of the chunk.
+const CHUNK: [u8; 4] = *b"HASH";
+
+/// The length of a `HASH` payload in bytes: the `u32` flags and the 16-byte
+/// digest.
+const PAYLOAD_LEN: usize = 20;
+
+/// The digest of a `HASH` chunk.
 #[derive(Debug, Clone)]
-pub struct ShaderHash {
-    /// HASH flags (`DxilShaderHash::Flags`).
+pub struct ShaderDigest {
+    /// The flags (`DxilShaderHashFlags`).
     pub flags: u32,
     /// The 16-byte digest.
     pub bytes: [u8; 16],
 }
 
-/// Parse a HASH chunk.
-///
-/// The payload is exactly a four-byte flags field followed by a 16-byte
-/// digest, matching Microsoft's `DxilShaderHash` structure. No public
-/// Microsoft contract was found for `XHSH`, so that `FourCC` is deliberately
-/// left opaque by the container dispatcher.
-#[must_use]
-pub fn parse_hash(data: &[u8], fourcc: [u8; 4]) -> Option<ShaderHash> {
-    if &fourcc != b"HASH" || data.len() != 20 {
-        None
-    } else {
-        let flags = u32::from_le_bytes(data[..4].try_into().ok()?);
-        let bytes = data[4..20].try_into().ok()?;
-        Some(ShaderHash { flags, bytes })
+impl ShaderDigest {
+    /// Parse a `HASH` payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChunkParseError::Invalid`] when the payload is not 20 bytes.
+    pub fn parse(data: &[u8]) -> Result<Self, ChunkParseError> {
+        let reader = Reader::new(CHUNK, data);
+        if reader.len() != PAYLOAD_LEN {
+            return Err(reader.invalid("payload", "the payload is not 20 bytes"));
+        }
+        Ok(Self {
+            flags: reader.u32("flags", 0)?,
+            bytes: reader.array("digest", 4)?,
+        })
     }
 }
 
-impl ChunkWriter for ShaderHash {
+impl ChunkWriter for ShaderDigest {
     fn fourcc(&self) -> [u8; 4] {
-        *b"HASH"
+        CHUNK
     }
 
-    fn write_payload(&self) -> Result<alloc::vec::Vec<u8>, ChunkWriteError> {
-        let mut buf = alloc::vec::Vec::new();
-        buf.extend_from_slice(&self.flags.to_le_bytes());
+    fn write_payload(&self) -> Result<Vec<u8>, ChunkWriteError> {
+        let mut buf = Vec::with_capacity(PAYLOAD_LEN);
+        write_u32(&mut buf, self.flags);
         buf.extend_from_slice(&self.bytes);
         Ok(buf)
     }
 }
 
-impl fmt::Display for ShaderHash {
+impl fmt::Display for ShaderDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "// Hash: ")?;
         for byte in self.bytes {
@@ -67,10 +81,25 @@ mod tests {
         bytes[..4].copy_from_slice(&1u32.to_le_bytes());
         bytes[4..].copy_from_slice(&[0x5a; 16]);
 
-        let parsed = parse_hash(&bytes, *b"HASH").expect("valid HASH");
+        let parsed = ShaderDigest::parse(&bytes).expect("valid HASH");
         assert_eq!(parsed.flags, 1);
         assert_eq!(parsed.bytes, [0x5a; 16]);
         assert_eq!(parsed.write_payload().expect("the chunk writes"), bytes);
-        assert!(parse_hash(&bytes[..8], *b"XHSH").is_none());
+    }
+
+    #[test]
+    fn a_malformed_payload_gives_its_error() {
+        let bytes = [0u8; 21];
+        for (name, data) in [("short", &bytes[..8]), ("long", &bytes[..])] {
+            assert_eq!(
+                ShaderDigest::parse(data).map(|_| ()),
+                Err(ChunkParseError::Invalid {
+                    chunk: CHUNK,
+                    field: "payload",
+                    rule: "the payload is not 20 bytes",
+                }),
+                "row {name}"
+            );
+        }
     }
 }
