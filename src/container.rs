@@ -40,9 +40,9 @@ struct HeaderLayout {
 /// The length of the container header in bytes.
 const HEADER_LEN: usize = size_of::<HeaderLayout>();
 
-/// The offset of the digest in the container header. The checksum covers
+/// The bytes of the digest in the container header. The checksum covers
 /// each byte after the digest.
-pub(crate) const DIGEST_END: usize = offset_of!(HeaderLayout, major);
+pub const DIGEST: Range<usize> = offset_of!(HeaderLayout, digest)..offset_of!(HeaderLayout, major);
 
 /// The length of one entry of the chunk table: the offset of a chunk.
 const TABLE_ENTRY_LEN: usize = 4;
@@ -54,8 +54,7 @@ const CHUNK_HEADER_LEN: usize = 8;
 // Anchors from the DirectX container specification that the layout keeps.
 const _: () = {
     assert!(HEADER_LEN == 0x20);
-    assert!(offset_of!(HeaderLayout, digest) == 4);
-    assert!(DIGEST_END == 20);
+    assert!(DIGEST.start == 4 && DIGEST.end == 20);
     assert!(offset_of!(HeaderLayout, size) == 24);
 };
 
@@ -123,7 +122,7 @@ impl<'a> Container<'a> {
     #[must_use]
     pub fn checksum_matches(&self) -> bool {
         self.bytes
-            .get(DIGEST_END..)
+            .get(DIGEST.end..)
             .and_then(|body| checksum_of_body(body).ok())
             .is_some_and(|digest| digest == self.digest)
     }
@@ -306,7 +305,7 @@ fn parse_at(input: &[u8], offset: usize) -> Result<Container<'_>, ContainerError
         return Err(ContainerError::Magic { found });
     }
     let mut digest = [0; 16];
-    digest.copy_from_slice(&header[offset_of!(HeaderLayout, digest)..DIGEST_END]);
+    digest.copy_from_slice(&header[DIGEST]);
     let version = ContainerVersion {
         major: field!(le_u16, major),
         minor: field!(le_u16, minor),

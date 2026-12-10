@@ -7,7 +7,7 @@
 //! first word and `(bits >> 2) | 1` in its last word, in place of the MD5
 //! length at its end.
 
-use crate::container::{DIGEST_END, MAGIC};
+use crate::container::{DIGEST, MAGIC};
 use crate::error::ContainerError;
 use crate::util::leading_magic;
 
@@ -100,7 +100,7 @@ pub fn checksum(container: &[u8]) -> Result<[u8; 16], ContainerError> {
 /// Returns the errors of [`checksum`].
 pub fn update_checksum(container: &mut [u8]) -> Result<(), ContainerError> {
     let digest = checksum(container)?;
-    container[MAGIC.len()..DIGEST_END].copy_from_slice(&digest);
+    container[DIGEST].copy_from_slice(&digest);
     Ok(())
 }
 
@@ -111,11 +111,11 @@ fn body(container: &[u8]) -> Result<&[u8], ContainerError> {
         return Err(ContainerError::Magic { found });
     }
     container
-        .get(DIGEST_END..)
+        .get(DIGEST.end..)
         .ok_or(ContainerError::Truncated {
             field: "digest",
-            offset: MAGIC.len(),
-            len: DIGEST_END - MAGIC.len(),
+            offset: DIGEST.start,
+            len: DIGEST.len(),
             available: container.len(),
         })
 }

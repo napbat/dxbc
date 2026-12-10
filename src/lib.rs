@@ -78,8 +78,8 @@ pub use checksum::{checksum, update_checksum};
 pub use chunk::{Chunk, ChunkData, ChunkParseError, ChunkWriteError, ChunkWriter, WritableChunk};
 #[doc(inline)]
 pub use container::{
-    ChunkRange, Container, ContainerLayout, ContainerVersion, MAGIC, SHADER_FOURCC, Scan, encode,
-    encode_with_header, scan,
+    ChunkRange, Container, ContainerLayout, ContainerVersion, DIGEST, MAGIC, SHADER_FOURCC, Scan,
+    encode, encode_with_header, scan,
 };
 #[doc(inline)]
 pub use error::ContainerError;
