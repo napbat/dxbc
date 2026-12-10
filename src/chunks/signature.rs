@@ -35,6 +35,8 @@ pub struct Signature<'a> {
     /// include compiler-specific DWORD padding and may also contain unreferenced
     /// strings, so they must be retained verbatim.
     pub trailing_data: Vec<u8>,
+    /// The offset of the first element record in the payload.
+    records_at: usize,
     original: Option<Original<'a>>,
 }
 
@@ -433,7 +435,22 @@ impl<'a> Signature<'a> {
             fourcc,
             elements,
             trailing_data: Vec::new(),
+            records_at: HEADER_LEN,
             original: None,
         }
+    }
+
+    /// Return the byte range of the record of the element `index` in the
+    /// payload: where the parsed payload holds it, or, for a signature that
+    /// [`Signature::new`] made, where the write puts it. Returns `None` when
+    /// the signature has no element `index` or names no layout.
+    #[must_use]
+    pub fn element_range(&self, index: usize) -> Option<core::ops::Range<usize>> {
+        if index >= self.elements.len() {
+            return None;
+        }
+        let stride = Version::from_fourcc(self.fourcc)?.stride();
+        let start = self.records_at.checked_add(index.checked_mul(stride)?)?;
+        Some(start..start.checked_add(stride)?)
     }
 }

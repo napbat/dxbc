@@ -152,3 +152,44 @@ impl ShaderVersion {
         self.minor
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ShaderStage::{Domain, Geometry, Hull, Pixel, Vertex};
+
+    /// A stage reads the last present stage before it that feeds it, and the
+    /// vertex stage reads none.
+    #[test]
+    fn a_stage_reads_the_last_present_stage_that_feeds_it() {
+        let rows = [
+            (
+                "pixel after vertex",
+                Pixel,
+                &[Vertex, Pixel][..],
+                Some(Vertex),
+            ),
+            (
+                "pixel after domain",
+                Pixel,
+                &[Pixel, Domain, Hull, Vertex],
+                Some(Domain),
+            ),
+            (
+                "pixel after geometry",
+                Pixel,
+                &[Vertex, Geometry, Pixel],
+                Some(Geometry),
+            ),
+            (
+                "domain after hull",
+                Domain,
+                &[Vertex, Hull, Domain],
+                Some(Hull),
+            ),
+            ("vertex first", Vertex, &[Vertex, Pixel], None),
+        ];
+        for (name, stage, present, expected) in rows {
+            assert_eq!(stage.upstream_in(present), expected, "{name}");
+        }
+    }
+}

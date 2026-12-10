@@ -107,7 +107,19 @@ impl<'a> Container<'a> {
     /// major version is not 1. The chunks must follow the table with no gap,
     /// as the DirectX shader compiler requires.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ContainerError> {
-        parse_at(bytes, 0)
+        Self::parse_at(bytes, 0)
+    }
+
+    /// Parse the container that starts at `offset` of `input`, such as a
+    /// container that a [`scan`] found or a [`ContainerLayout`] placed.
+    /// [`Container::offset`] is `offset`, and the offsets of each error count
+    /// from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Container::parse`].
+    pub fn parse_at(input: &'a [u8], offset: usize) -> Result<Self, ContainerError> {
+        parse_at(input, offset)
     }
 
     /// Return the first chunk with the four-character code `fourcc`.

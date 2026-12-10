@@ -71,6 +71,17 @@ fn accepted_parameter_offset_is_preserved_until_edited() {
         parsed.write_payload().expect("the chunk writes"),
         noncanonical
     );
+    assert_eq!(
+        parsed.element_range(0),
+        Some(12..36),
+        "the record follows the header field"
+    );
+    assert_eq!(parsed.element_range(1), None, "one element");
+    assert_eq!(
+        Signature::new(*b"ISGN", parsed.elements.clone()).element_range(0),
+        Some(8..32),
+        "a new signature writes its records after the header"
+    );
     parsed.elements[0].semantic_index = 1;
     let edited = parsed.write_payload().expect("the chunk writes");
     assert_ne!(edited, noncanonical);

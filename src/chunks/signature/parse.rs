@@ -29,11 +29,12 @@ impl<'a> Signature<'a> {
         let reader = Reader::new(fourcc, data);
         let version = Version::from_fourcc(fourcc)
             .ok_or(reader.unsupported("fourcc", u64::from(u32::from_le_bytes(fourcc))))?;
-        let (elements, trailing_data) = parse_elements(reader, version)?;
+        let (elements, trailing_data, records_at) = parse_elements(reader, version)?;
         let mut signature = Self {
             fourcc,
             elements,
             trailing_data,
+            records_at,
             original: None,
         };
         signature.original = Some(Original::new(&reader, canonical(&signature))?);
@@ -41,12 +42,12 @@ impl<'a> Signature<'a> {
     }
 }
 
-/// Parse the element records of `version` and the bytes after the last
-/// referenced semantic name.
+/// Parse the element records of `version`, the bytes after the last
+/// referenced semantic name, and the offset of the first record.
 fn parse_elements(
     reader: Reader<'_>,
     version: Version,
-) -> Result<(Vec<Element<'_>>, Vec<u8>), ChunkParseError> {
+) -> Result<(Vec<Element<'_>>, Vec<u8>, usize), ChunkParseError> {
     let count = reader.size("element count", 0)?;
     let parameter_offset = reader.size("parameter offset", 4)?;
     if parameter_offset < HEADER_LEN || !parameter_offset.is_multiple_of(WORD_LEN) {
@@ -119,5 +120,5 @@ fn parse_elements(
     }
 
     let trailing = reader.data().get(strings_end..).unwrap_or_default();
-    Ok((elements, Vec::from(trailing)))
+    Ok((elements, Vec::from(trailing), parameter_offset))
 }
