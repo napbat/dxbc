@@ -1,0 +1,43 @@
+[package]
+name = "dxbc"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Reader and writer of DirectX shader containers (DXBC/DXIL): the container, its checksum and its parts, with no instruction decoder"
+license = "MIT"
+repository = "https://github.com/napbat/dxbc"
+readme = "README.md"
+keywords = ["dxbc", "dxil", "directx", "shader", "container"]
+categories = ["parser-implementations", "graphics"]
+
+[dependencies]
+memchr = { version = "2.8.0", default-features = false }
+# The zlib streams of the native programs of Xbox Series containers.
+miniz_oxide = "0.9"
+nostdio = "0.2.0"
+
+[lints.rust]
+warnings = { level = "deny", priority = -2 }
+unused = { level = "deny", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+future_incompatible = { level = "deny", priority = -1 }
+missing_docs = "deny"
+unsafe_code = "forbid"
+missing_debug_implementations = "deny"
+unused_lifetimes = "deny"
+redundant_lifetimes = "deny"
+trivial_numeric_casts = "deny"
+
+[lints.clippy]
+allow_attributes = { level = "deny", priority = -1 }
+allow_attributes_without_reason = "deny"
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+[lints.rustdoc]
+all = { level = "warn", priority = -1 }
